@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run Veil main's examples (`#check_invariants`) with both `veil.smt.backend`s.
 
-Veil workspace: a sibling `veil` checkout (env VEIL), branch `smgmt` (adds `veil.smt.backend "smgmt" | "lean-smt"`
+Veil workspace: a sibling `veil` checkout (env VEIL) of branch `smgmt-pr` of https://github.com/verse-lab/veil
+(Veil PR #227: adds `veil.smt.backend "smgmt" | "lean-smt"`
 and `require smgmt` @ v4.35.0). For every (example, config) this writes a non-module copy of the
 example to <out>/gen/<config>/<example>.lean (so that the bench prelude can be inserted) that
 
