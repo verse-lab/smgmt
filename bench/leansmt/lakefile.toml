@@ -1,0 +1,10 @@
+name = "leansmtbench"
+defaultTargets = ["LeanSmtBench"]
+
+[[require]]
+name = "smt"
+git = "https://github.com/ufmg-smite/lean-smt"
+rev = "no_mathlib"
+
+[[lean_lib]]
+name = "LeanSmtBench"

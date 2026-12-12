@@ -1,0 +1,18 @@
+name = "smgmt"
+version = "0.1.0"
+defaultTargets = ["Smgmt"]
+
+[[lean_lib]]
+name = "Smgmt"
+# native code for the tactic (loaded by `lake build`, `lake lean` and the editor; `lake env lean`
+# interprets it, several times slower on large problems)
+precompileModules = true
+
+[[lean_lib]]
+name = "Tests"
+
+# term/sort handlers for the extensibility benchmark (bench/ext_problems.lean); not a default target
+[[lean_lib]]
+name = "ExtHandlers"
+srcDir = "bench"
+roots = ["ExtHandlers"]

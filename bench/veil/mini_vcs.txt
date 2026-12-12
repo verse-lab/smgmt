@@ -1,0 +1,105 @@
+# veil-mini v2: VCs of Veil's examples run by bench/veil/mini.sh (bench/veil/run_veil.py --mini).
+# Format: <example> <VC name>. Built from the full 10 s run (snapshot 66b3a8c):
+# all 60 SMT VCs that ours (reconstructing) failed there,
+# plus 23 SMT VCs it proved (median-time per failing example, the slowest ones, v1 regression guards,
+# p90-time ones from other examples). Other VCs of these examples get `sorry` before the solver step.
+# The previous list (44 VCs, 4 examples): bench/veil/mini_vcs_v1.txt.
+# AWS_AWSFixed: 2 failures + 1 successes
+AWS_AWSFixed EnactorApply_CleanupBounds
+AWS_AWSFixed EnactorReceive_CleanupBounds
+AWS_AWSFixed EnactorReceive_EnactorShape  # median-time success
+# Demo_FloodSet_FloodSetCommented: 0 failures + 1 successes
+Demo_FloodSet_FloodSetCommented nodeDecide_agreement  # p90-time success
+# Demo_FloodSet_FloodSetProgram: 3 failures + 1 successes
+Demo_FloodSet_FloodSetProgram node_round2_agreement
+Demo_FloodSet_FloodSetProgram node_round2_decision_min
+Demo_FloodSet_FloodSetProgram node_round2_out_value
+Demo_FloodSet_FloodSetProgram node_round2_crashing_counted  # median-time success
+# Distributed_ReliableBroadcast: 21 failures + 1 successes
+Distributed_ReliableBroadcast node_recv2_echo_agreement
+Distributed_ReliableBroadcast node_recv2_echo_delivered_quorum
+Distributed_ReliableBroadcast node_recv2_echo_echo_once
+Distributed_ReliableBroadcast node_recv2_echo_integrity
+Distributed_ReliableBroadcast node_recv2_echo_vote_input
+Distributed_ReliableBroadcast node_recv2_echo_vote_once
+Distributed_ReliableBroadcast node_recv2_echo_vote_sent
+Distributed_ReliableBroadcast node_recv2_initial_agreement
+Distributed_ReliableBroadcast node_recv2_initial_delivered_quorum
+Distributed_ReliableBroadcast node_recv2_initial_echo_once
+Distributed_ReliableBroadcast node_recv2_initial_echo_sent
+Distributed_ReliableBroadcast node_recv2_initial_integrity
+Distributed_ReliableBroadcast node_recv2_initial_vote_input
+Distributed_ReliableBroadcast node_recv2_initial_vote_once
+Distributed_ReliableBroadcast node_recv2_initial_vote_sent
+Distributed_ReliableBroadcast node_recv2_vote_agreement
+Distributed_ReliableBroadcast node_recv2_vote_delivered_quorum
+Distributed_ReliableBroadcast node_recv2_vote_echo_sent
+Distributed_ReliableBroadcast node_recv2_vote_integrity
+Distributed_ReliableBroadcast node_recv2_vote_vote_input
+Distributed_ReliableBroadcast node_recv2_vote_vote_once
+Distributed_ReliableBroadcast net_byz_send_initial_agreement  # median-time success
+# Ivy_Blockchain: 6 failures + 1 successes
+Ivy_Blockchain add_transaction_safety_0
+Ivy_Blockchain begin_broadcast_adversary_safety_0
+Ivy_Blockchain begin_broadcast_safety_0
+Ivy_Blockchain byzantine_broadcast_safety_0
+Ivy_Blockchain find_block_safety_0
+Ivy_Blockchain sabotage_safety_0
+Ivy_Blockchain begin_broadcast_adversary_inv_10  # median-time success
+# Ivy_ChordRingMaintenance: 0 failures + 1 successes
+Ivy_ChordRingMaintenance stabilize_manual_8  # p90-time success
+# Ivy_MultiSigMajority: 0 failures + 1 successes
+Ivy_MultiSigMajority add_sig_paid_if_enough_sigs  # p90-time success
+# Ivy_NOPaxos: 19 failures + 1 successes
+Ivy_NOPaxos handle_slot_lookup_cgs_coherence
+Ivy_NOPaxos handle_slot_lookup_consistency
+Ivy_NOPaxos handle_slot_lookup_doesNotThrow
+Ivy_NOPaxos handle_slot_lookup_gh_committed_cause
+Ivy_NOPaxos handle_slot_lookup_lead_gap_commits
+Ivy_NOPaxos handle_slot_lookup_leader_reply_matches_log
+Ivy_NOPaxos handle_slot_lookup_leader_status_either
+Ivy_NOPaxos handle_slot_lookup_ll_coherence
+Ivy_NOPaxos handle_slot_lookup_log_coherence
+Ivy_NOPaxos handle_slot_lookup_log_smn
+Ivy_NOPaxos handle_slot_lookup_log_smn_gap_normal
+Ivy_NOPaxos handle_slot_lookup_log_valid_1
+Ivy_NOPaxos handle_slot_lookup_m_gap_commit_rep_len
+Ivy_NOPaxos handle_slot_lookup_m_gap_commit_rep_to_leader_only
+Ivy_NOPaxos handle_slot_lookup_m_gap_commit_slot
+Ivy_NOPaxos handle_slot_lookup_r_gap_commit_reps_source
+Ivy_NOPaxos handle_slot_lookup_smn_coherence
+Ivy_NOPaxos handle_slot_lookup_status_coherence
+Ivy_NOPaxos handle_slot_lookup_valid_sess_msg_num
+Ivy_NOPaxos handle_gap_commit_rep_cgs_coherence  # median-time success
+# Ivy_PaxosFirstOrder: 0 failures + 1 successes
+Ivy_PaxosFirstOrder send_1a_choosable_proposal  # p90-time success
+# Ivy_ReliableBroadcast: 2 failures + 2 successes
+Ivy_ReliableBroadcast echo_delivered_requires_vote_quorum
+Ivy_ReliableBroadcast echo_voted_requires_echo_quorum_or_vote_quorum
+Ivy_ReliableBroadcast vote_initial_value_iff_initial_msg  # median-time success
+Ivy_ReliableBroadcast byz_voted_requires_echo_quorum_or_vote_quorum_tr  # slow success (47.3 s)
+# Ivy_SuzukiKasami: 6 failures + 1 successes
+Ivy_SuzukiKasami exit_no_consecutive_privilege
+Ivy_SuzukiKasami exit_token_relation
+Ivy_SuzukiKasami exit_unique_tokens
+Ivy_SuzukiKasami rcv_request_no_consecutive_privilege
+Ivy_SuzukiKasami rcv_request_token_relation
+Ivy_SuzukiKasami rcv_request_unique_tokens
+Ivy_SuzukiKasami succ_single_privilege  # median-time success
+# Ivy_TwoPhaseCommit: 0 failures + 1 successes
+Ivy_TwoPhaseCommit vote1_manual_1  # p90-time success
+# Ivy_VerticalPaxosFirstOrder: 1 failures + 4 successes
+Ivy_VerticalPaxosFirstOrder propose_complete_choosable_decision
+Ivy_VerticalPaxosFirstOrder join_round_join_ack_msg_property3  # median-time success
+Ivy_VerticalPaxosFirstOrder decide_choosable_proposal  # slow success (39.8 s)
+Ivy_VerticalPaxosFirstOrder decide_complete_choosable_decision  # slow success (37.5 s)
+Ivy_VerticalPaxosFirstOrder decide_coherence  # slow success (32.7 s)
+# StellarConsensus_SCP: 0 failures + 2 successes
+StellarConsensus_SCP change_ballot_inv_2  # v1 regression guard
+StellarConsensus_SCP byzantine_step_inv_2_tr  # v1 regression guard
+# Tutorial_FloodSet: 0 failures + 2 successes
+Tutorial_FloodSet advanceRound_crash_round_gap  # v1 regression guard
+Tutorial_FloodSet nodeDecide_crash_round_gap  # v1 regression guard
+# Tutorial_Ring: 0 failures + 2 successes
+Tutorial_Ring send_no_bypass  # v1 regression guard
+Tutorial_Ring recv_no_bypass  # v1 regression guard

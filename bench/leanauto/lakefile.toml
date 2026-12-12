@@ -1,0 +1,12 @@
+name = "leanautobench"
+defaultTargets = ["LeanAutoBench"]
+
+# lean-auto + Duper (proof-reconstructing native backend of lean-auto), no Mathlib.
+# Duper v4.36.0 pins lean-auto v4.36.0 (same revision as lean-smt's in ../leansmt) and batteries.
+[[require]]
+name = "Duper"
+git = "https://github.com/leanprover-community/duper.git"
+rev = "v4.36.0"
+
+[[lean_lib]]
+name = "LeanAutoBench"
