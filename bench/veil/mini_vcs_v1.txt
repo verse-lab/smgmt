@@ -1,0 +1,52 @@
+# veil-mini: VCs of Veil's examples run by bench/veil/mini.sh (bench/veil/run_veil.py --mini).
+# Format: <example> <VC name>. All VCs that ours (reconstructing) failed in the first full run
+# (no cvc5 options) in these examples, plus a sample of SMT VCs it proved.
+# The other VCs of these examples are closed with `sorry` before the solver step.
+# Tutorial_FloodSet: 6 failures + 6 successes (of 58 SMT VCs)
+Tutorial_FloodSet advanceRound_crash_round_gap
+Tutorial_FloodSet advanceRound_participants_have_equal_W_after_crash_free
+Tutorial_FloodSet crash_crash_round_gap
+Tutorial_FloodSet crash_crash_round_gap_or_current
+Tutorial_FloodSet crash_participants_have_equal_W_after_crash_free
+Tutorial_FloodSet nodeDecide_crash_round_gap
+Tutorial_FloodSet advanceRound_agreement
+Tutorial_FloodSet advanceRound_decision_only_at_end
+Tutorial_FloodSet crash_crashed_in_round_le_round
+Tutorial_FloodSet crash_strong_validity
+Tutorial_FloodSet initializer_decision_crashed_after_end
+Tutorial_FloodSet nodeDecide_crash_round_gap_or_current
+# Tutorial_Ring: 3 failures + 3 successes (of 12 SMT VCs)
+Tutorial_Ring recv_no_bypass
+Tutorial_Ring recv_receive_self_msg_only_if_greatest
+Tutorial_Ring send_no_bypass
+Tutorial_Ring initializer_leader_greatest
+Tutorial_Ring initializer_single_leader
+Tutorial_Ring send_leader_greatest
+# StellarConsensus_SCP: 14 failures + 6 successes (of 63 SMT VCs)
+StellarConsensus_SCP byzantine_step_inv_2_tr
+StellarConsensus_SCP byzantine_step_inv_3_tr
+StellarConsensus_SCP change_ballot_inv_2
+StellarConsensus_SCP change_ballot_inv_3
+StellarConsensus_SCP nomination_update_inv_2
+StellarConsensus_SCP nomination_update_inv_3
+StellarConsensus_SCP receive_accept_commit_inv_2
+StellarConsensus_SCP receive_accept_commit_inv_3
+StellarConsensus_SCP receive_accept_prepare_inv_2
+StellarConsensus_SCP receive_accept_prepare_inv_3
+StellarConsensus_SCP receive_vote_commit_inv_2
+StellarConsensus_SCP receive_vote_commit_inv_3
+StellarConsensus_SCP receive_vote_prepare_inv_2
+StellarConsensus_SCP receive_vote_prepare_inv_3
+StellarConsensus_SCP byzantine_step_intertwined_safe_tr
+StellarConsensus_SCP change_ballot_inv_1
+StellarConsensus_SCP initializer_inv_3
+StellarConsensus_SCP nomination_update_inv_5
+StellarConsensus_SCP receive_accept_prepare_inv_0
+StellarConsensus_SCP receive_vote_commit_inv_4
+# Ivy_DecentralizedLock: 6 successes (all configs prove all its VCs)
+Ivy_DecentralizedLock initializer_mutex
+Ivy_DecentralizedLock take_lock_mutex
+Ivy_DecentralizedLock release_lock_mutex
+Ivy_DecentralizedLock take_lock_manual_1
+Ivy_DecentralizedLock release_lock_manual_2
+Ivy_DecentralizedLock take_lock_manual_3

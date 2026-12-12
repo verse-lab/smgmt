@@ -1,0 +1,20 @@
+.lake/
+*.olean
+# benchmark outputs (bench/ scripts write their results here)
+/bench-out/
+Bench/Gen/
+bench/leansmt/.lake/
+bench/leansmt/LeanSmtBench/Gen/
+bench/leansmt/build.log
+__pycache__/
+.claude/
+
+# Veil evaluation: upstream clone (bench/veil/setup.sh) and build dirs
+bench/veil/veil/
+bench/veil/**/.lake/
+bench/veil/deps/
+bench/leanauto/.lake/
+bench/leanauto/LeanAutoBench/Gen/
+bench/veil/__pycache__/
+bench/veil/veil-*/
+bench/veil/deps

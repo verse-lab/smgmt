@@ -1,0 +1,17 @@
+# VCs that checkpoint 1 (38e09fb) proved and checkpoint 2 (2f01b30) did not (ours / ours-trust,
+# 10 s), plus passing neighbours that got much slower. `run_veil.py --only <this file>`.
+Ivy_PaxosEPR decide_coherence
+Ivy_PaxosEPR propose_choosable_proposal  # neighbour
+Ivy_PaxosFirstOrder decide_coherence
+Ivy_PaxosFirstOrder propose_choosable_proposal
+Ivy_PaxosFirstOrder cast_vote_choosable_proposal  # neighbour, 4.0 s -> 11.1 s
+Ivy_VerticalPaxosFirstOrder decide_coherence
+Ivy_VerticalPaxosFirstOrder decide_complete_choosable_decision  # ours-trust
+Ivy_VerticalPaxosFirstOrder mark_complete_complete_choosable_decision  # neighbour, 0.8 s -> 10.5 s
+Ivy_VerticalPaxosFirstOrder decide_choosable_proposal  # neighbour
+Demo_FloodSet_FloodSetCommented advanceRound_participants_have_equal_W_after_crash_free
+Demo_FloodSet_FloodSetCommented nodeDecide_agreement  # neighbour, 3.1 s -> 18.0 s
+Demo_FloodSet_FloodSetCommented crash_participants_have_equal_W_after_crash_free  # neighbour
+Tutorial_FloodSet advanceRound_participants_have_equal_W_after_crash_free
+Tutorial_FloodSet nodeDecide_participants_have_equal_W_after_crash_free  # neighbour, 0.5 s -> 2.8 s
+Demo_FloodSet_FloodSetProgram node_round2_settled  # guard: gained by the bounded speculative attempt (a0c41cd)

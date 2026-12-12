@@ -1,0 +1,16 @@
+diff --git a/Veil/Core/Tools/Verifier/Server.lean b/Veil/Core/Tools/Verifier/Server.lean
+index cee6877d..be2fc0f3 100644
+--- a/Veil/Core/Tools/Verifier/Server.lean
++++ b/Veil/Core/Tools/Verifier/Server.lean
+@@ -97,7 +97,10 @@ private def fillOwnerLocked (pool : IO.Ref DispatcherState) (owner : VCManagerEn
+   if ← owner.cancelTk.isSet then
+     mgr.cancelAllDischargers
+     return false
+-  let numCores ← getNumCores
++  -- smgmt evaluation patch: `VEIL_BENCH_WORKERS` caps the number of concurrent dischargers
++  let numCores ← match (← IO.getEnv "VEIL_BENCH_WORKERS").bind String.toNat? with
++    | some n => pure n
++    | none => getNumCores
+   let ready := mgr.readyTasks.take (numCores - (← pool.get).physicalTasks.size)
+   for (vc, discharger) in ready do
+     let discharger' ← discharger.run
