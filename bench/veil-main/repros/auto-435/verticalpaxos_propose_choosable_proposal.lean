@@ -1,7 +1,7 @@
 import Smgmt
 
 /-! Veil main, Examples/Ivy/VerticalPaxosFirstOrder.lean, VC `propose_choosable_proposal` (one of the
-three VCs whose `prove_veil_invariant_goal` proofs Veil's `smgmt` branch dropped): the goal of the
+three VCs whose `prove_veil_invariant_goal` proofs Veil PR #227, branch `smgmt-pr`, drops): the goal of the
 discharger `propose_choosable_proposal_1_WP`, with Veil's state-representation binders removed
 (unused by the goal) and the `th.`/`st.`/`tot.` locals renamed.
 

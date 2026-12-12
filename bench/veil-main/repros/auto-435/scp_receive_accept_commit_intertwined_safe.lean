@@ -1,7 +1,8 @@
 import Smgmt
 
-/-! Veil main, Examples/StellarConsensus/SCP.lean, VC `receive_accept_commit_intertwined_safe` (the one
-manual proof that Veil's `smgmt` branch keeps, `prove_veil_invariant_goal`; the run comments it out,
+/-! Veil main, Examples/StellarConsensus/SCP.lean, VC `receive_accept_commit_intertwined_safe` (a
+manual proof, `prove_veil_invariant_goal`, that an early version of the Veil integration kept and
+Veil PR #227, branch `smgmt-pr`, removes; the run comments it out,
 `--drop-manual`): the goal of the discharger `receive_accept_commit_intertwined_safe_1_WP`, with
 Veil's state-representation binders removed (unused by the goal) and the `st.`/`bg.`/`tot.` locals
 renamed. Not a lean-smt VC: lean-smt reconstructing returns `unknown`.
