@@ -56,4 +56,25 @@ def hashMapHandler : SmtHandler := fun ctx e => do
     return some (l [l [a "as", a "const", ← ctx.transSort coll], ← noneOf ctx V])
   | _ => return none
 
+/-! Readings for cvc5's proof certificates (`smt.reconstruction "proof"`): the array operators
+the handler produces, as `Std.HashMap` operations (the declarative `op` templates are readings by
+themselves; a programmatic handler's output needs these), and the bridge for `contains`, whose
+encoding is not definitional. There is no extensionality for `Std.HashMap`: certificates that
+use it (`array-store-overwrite`, `arrays_ext`) are not replayable, correctly. -/
+
+/-- `select m k` -/
+@[smt_reading "select"] def readSelect {K V : Type} [BEq K] [Hashable K] (m : Std.HashMap K V)
+    (k : K) : Option V := m[k]?
+
+/-- `store m k o`: `insert` for `some v`, `erase` for `none` -/
+@[smt_reading "store"] def readStore {K V : Type} [BEq K] [Hashable K] (m : Std.HashMap K V)
+    (k : K) : Option V → Std.HashMap K V
+  | some v => m.insert k v
+  | none => m.erase k
+
+@[smt_bridge] theorem contains_bridge {K V : Type} [BEq K] [Hashable K] [EquivBEq K]
+    [LawfulHashable K] (m : Std.HashMap K V) (k : K) :
+    (m.contains k = true) = ¬ readSelect m k = none := by
+  rw [readSelect, Std.HashMap.contains_eq_isSome_getElem?, Option.isSome_iff_ne_none]
+
 end ExtHandlers

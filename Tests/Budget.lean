@@ -49,7 +49,11 @@ example (B : Int) (x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 x16 : Int)
   smt
 
 /-! A `sat` answer fails at once, without waiting for the budget. -/
-/-- error: smt: solver returned `sat` (the goal may be false, or more lemmas are needed) -/
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  a := 0
+  b := 0
+-/
 #guard_msgs in
 set_option smt.budget 1000 in
 example (a b : Int) : a < b := by smt

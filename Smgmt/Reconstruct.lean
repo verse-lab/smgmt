@@ -139,6 +139,53 @@ def arbitraryTerm (expected : Expr) : MetaM (Option Expr) := do
     return some (mkApp2 (mkConst ``Classical.ofNonempty [u]) expected inst)
   catch _ => return none
 
+/-- A closed term of type `expected` that occurs in `es` (at most `limit` subterms looked at). -/
+partial def occurringTerm (es : Array Expr) (expected : Expr) (limit : Nat := 20000) :
+    MetaM (Option Expr) := do
+  let seen ← IO.mkRef ({} : Std.HashSet Expr)
+  let count ← IO.mkRef 0
+  let rec go (e : Expr) : MetaM (Option Expr) := do
+    if (← count.get) ≥ limit then return none
+    if (← seen.get).contains e then return none
+    seen.modify (·.insert e)
+    count.modify (· + 1)
+    if !e.hasLooseBVars && !e.hasMVar && !e.isSort then
+      let ok ← try
+          let t ← inferType e
+          pure (!(← isProp t) && !(← whnfR t).isSort && (← isDefEq t expected))
+        catch _ => pure false
+      if ok then return some e
+    match e with
+    | .app f a => if let some r ← go f then return some r else go a
+    | .lam _ t b _ | .forallE _ t b _ => if let some r ← go t then return some r else go b
+    | .letE _ t v b _ =>
+      if let some r ← go t then return some r
+      if let some r ← go v then return some r
+      go b
+    | .mdata _ b | .proj _ _ b => go b
+    | _ => return none
+  for e in es do
+    if let some r ← go (← instantiateMVars e) then return some r
+  return none
+
+/-- Some term of type `expected`: `arbitraryTerm`, or a closed term of that type in the goal
+(`target` and the hypotheses): an element of a type without an instance, e.g. `l.getLast h : α`
+or `⟨n, hn⟩ : {n // 0 < n}` (the default of the reading of an application whose proof argument
+is not at hand, `Proof.symPhiBody`). -/
+def elementOf (target expected : Expr) : MetaM (Option Expr) := do
+  if let some e ← arbitraryTerm expected then return some e
+  -- (`arbitraryTerm` gives no element of a sort: `Prop`, the type of a `Prop`-valued application
+  -- `p i h`, has the instance `Nonempty Prop`)
+  try
+    let u ← getLevel expected
+    if let some inst ← synthInstance? (mkApp (mkConst ``Nonempty [u]) expected) then
+      return some (mkApp2 (mkConst ``Classical.ofNonempty [u]) expected inst)
+  catch _ => pure ()
+  if (← whnfR expected).isSort then return none
+  let hs := (← getLCtx).foldl (init := #[target]) fun acc d =>
+    if d.isImplementationDetail then acc else acc.push d.type
+  occurringTerm hs expected
+
 /-- A proof of the proposition `ty` for an erased proof argument (`FunSym.proofMask`): a local
 hypothesis, an instance (`[EquivBEq α]`), or `decide` for a closed decidable proposition. -/
 def findProof (ty : Expr) : MetaM (Option Expr) := do

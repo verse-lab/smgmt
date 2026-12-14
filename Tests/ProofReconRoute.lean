@@ -54,3 +54,72 @@ error: smt: solver returned `unknown`
 example (f : Int → Int) (h1 : ∀ z, f (z + 1) > f z) (h2 : ∀ z, f z < 10) : False := by
   smt
 
+
+/-! A certificate above `smt.proofMaxSteps` is rejected before it is read (`certificateSteps`, a
+scan of its lines), and `auto` goes on to the instance route at once, without its capped
+whole-goal attempt first. Scaling's `scale_unroll_256`: its certificate (9 581 steps) was rejected
+only after that attempt and a parse, the call ran out of its 20-s budget (`instances` alone proves
+it in 12–14 s; now 14 s). Before this fix, this goal took the capped attempt (402 > 50 steps). -/
+namespace ProofReconRouteSteps
+def usum : List Int → Int
+  | [] => 0
+  | x :: xs => x + usum xs
+
+/--
+steps (`smt.proofMaxSteps` 100)
+[smgmt] auto: the instance route
+-/
+#guard_msgs (substring := true) in
+set_option trace.smgmt true in
+set_option smt.proofMaxSteps 100 in
+set_option smt.autoWholeFirstSteps 50 in
+example (x1 x2 x3 x4 x5 x6 x7 x8 : Int) :
+    usum [x1, x2, x3, x4, x5, x6, x7, x8] = x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 := by
+  smt [usum]
+end ProofReconRouteSteps
+
+/-! `auto`'s capped first attempt of the instance route (`smt.autoWholeFirst`, 400 ms) is a firm
+cap: a replay that the ground check confirms (`reconstructAll`, `Budget.unspeculative`) stays
+within it. Before this fix, `unspeculative` lifted it: `scale_unroll_256`'s `grind` ran 5.6 s in a
+400-ms attempt. -/
+open Smgmt in
+#eval show IO Unit from do
+  let b ← Budget.new 20 10
+  let c ← b.capped 400 (firm := true)
+  let u := c.unspeculative
+  unless u.deadline ≤ c.deadline do throw (IO.userError "firm cap lifted")
+  unless (← u.remainingMs) ≤ 400 do throw (IO.userError "firm cap lifted")
+  -- (`reconstructAll`: half of what is left, within the cap)
+  unless (← u.capped ((← u.remainingMs) / 2)).deadline ≤ c.deadline do throw (IO.userError "firm cap lifted")
+  -- (a cap that is not firm is lifted, as before)
+  let c' ← b.capped 400
+  unless c'.unspeculative.deadline == b.deadline do throw (IO.userError "cap kept")
+
+/-! A certificate above `smt.autoProofMaxSteps` (counted before it is read): `auto` replays the
+instances first, with the whole budget, and the certificate only if that fails. (Large
+certificates replay and check slower than `grind` on the instances: scaling, 3 000–8 000 steps,
+1–15 s vs 0.2–4 s; `smt.proofMaxSteps` rose from 3 000 to 8 000 with the linear scope scan.) -/
+namespace ProofReconRouteAutoMax
+def usum : List Int → Int
+  | [] => 0
+  | x :: xs => x + usum xs
+
+/--
+steps (`smt.autoProofMaxSteps` 100): the instance route first
+-/
+#guard_msgs (substring := true) in
+set_option trace.smgmt true in
+set_option smt.autoProofMaxSteps 100 in
+example (x1 x2 x3 x4 x5 x6 x7 x8 : Int) :
+    usum [x1, x2, x3, x4, x5, x6, x7, x8] = x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 := by
+  smt [usum]
+
+-- (the instances' `grind` cannot do this nonlinear step: the certificate after them)
+/--
+[smgmt] instance route failed: smt: the solver proved the goal (unsat core: [H0_h,
+-/
+#guard_msgs (substring := true) in
+set_option trace.smgmt true in
+set_option smt.autoProofMaxSteps 100 in
+example (x y : Nat) (h : x * y = 6) (hx : 1 < x) (hy : 1 < y) (hxy : x ≤ y) : x + y = 5 := by smt
+end ProofReconRouteAutoMax

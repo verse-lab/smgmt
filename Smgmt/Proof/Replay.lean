@@ -57,6 +57,25 @@ structure RepState where
   results : Std.HashMap String StepRes := {}
   /-- `hk` ↦ (`∃ x, p x` proof, `k`): the `Exists.elim` frames of skolemisation -/
   elims : Std.HashMap FVarId (Expr × Expr) := {}
+  /-- `k` and `hk` of an `Exists.elim` frame ↦ (`hk`, the locals of its `∃` proof) -/
+  elimOf : Std.HashMap FVarId (FVarId × Array FVarId) := {}
+  /-- local ↦ the open scopes' assumptions (`assume-push`) it depends on, transitively
+  (`scopeDeps`) -/
+  sdeps : Std.HashMap FVarId (Array FVarId) := {}
+  /-- scope assumption ↦ the locals that depend on it, in the order of the context -/
+  members : Std.HashMap FVarId (Array FVarId) := {}
+  /-- the assumptions of `assume-push` -/
+  scopeHs : FVarIdSet := {}
+  /-- local ↦ the locals its type and value mention (readings skipped), as `scopeDeps` found them;
+  a scope's step (a lambda over the closed steps inside it) gets them from those
+  (`presetDeps`), instead of a pass over its value -/
+  fdeps : Std.HashMap FVarId (Array FVarId) := {}
+  /-- the locals of a scope's step, before `scopeDeps` sees it -/
+  presetDeps : Std.HashMap FVarId (Array FVarId) := {}
+  /-- the slots of the context before this one have their `sdeps` -/
+  scanIdx : Nat := 0
+  /-- statistics: locals looked at by the dependency scans of `step-pop` (`Tests`: linear) -/
+  scopeScanned : Nat := 0
   /-- open `assume-push` scopes: (local assumption, its node, number of local declarations of
   the context before it) -/
   scopes : Array (Expr × Nat × Nat) := #[]
@@ -80,7 +99,8 @@ structure RepState where
   auxSteps : Bool := false
   /-- at most this many commands to replay (0: no limit) -/
   maxSteps : Nat := 0
-  /-- time (ns) by phase: bridges, fallback tactics, rule reconstructions, checks -/
+  /-- time (ns) by phase: bridges, fallback tactics (in all, `fallback`, and per rule,
+  `fallback:<rule>`), rule reconstructions (`rule:<rule>`), checks -/
   times : Std.HashMap String Nat := {}
 
 abbrev PM := StateRefT RepState RM
@@ -219,12 +239,19 @@ def clauseLits (p : Nat) (target? : Option Nat) : PM (Array Nat) := do
   if target? == some p then return #[p]
   return (← orArgs? p).getD #[p]
 
+/-- Erase locals of the reconstruction's context. (`LocalContext.erase` drops trailing empty
+slots, so later locals may take the slots of erased ones: `scopeDeps` starts at the lowest.) -/
+def eraseLocals (fs : Array FVarId) : PM Unit := do
+  let lctx := fs.foldl (fun l f => l.erase f) (← getThe ReadState).lctx
+  modifyThe ReadState fun s => { s with lctx }
+  modify fun s => { s with scanIdx := min s.scanIdx lctx.decls.size }
+
 /-- `fun (x : ty) => k x`, built in the reconstruction's context. -/
 def withLocal (n : Name) (ty : Expr) (k : Expr → PM Expr) : PM Expr := do
   let x ← addLocal n ty
   let b ← k x
   let lam ← inCtx (mkLambdaFVars #[x] b)
-  modifyThe ReadState fun s => { s with lctx := s.lctx.erase x.fvarId! }
+  eraseLocals #[x.fvarId!]
   return lam
 
 /-- From `h : R(p)` (a clause with literals `lits`, reading `e`) and the false literals, a proof
@@ -324,7 +351,7 @@ def withLocal' (n : Name) (ty : Expr) (k : Expr → PM (Option Expr)) : PM (Opti
   let x ← addLocal n ty
   let b ← k x
   let r ← b.mapM fun b => inCtx (mkLambdaFVars #[x] b)
-  modifyThe ReadState fun s => { s with lctx := s.lctx.erase x.fvarId! }
+  eraseLocals #[x.fvarId!]
   return r
 
 /-- The proof of the conjunct `lit` from `h : R(d)` (`e`), if it is among `d`'s flattened conjuncts. -/
@@ -549,7 +576,16 @@ def bridgeTac : String :=
 `Decidable` instances of `if`s. The context holds the guards `x ≥ 0` of `Int` variables that stand
 for `Nat` binders (`bridgeFact`). -/
 
-abbrev BM := ReaderT (Std.HashMap FVarId Expr) MetaM
+/-- The bridges' context: the guards of `Int` variables that stand for `Nat` binders
+(`bridgeFact`), the `@[smt_inline]` equations the translation used (`TransState.usedInlines`,
+unfolded by `bInline`), and how many more unfoldings by them are allowed (against an equation
+whose right-hand side unfolds again). -/
+structure BCtx where
+  guards : Std.HashMap FVarId Expr := {}
+  inlines : Array Name := #[]
+  fuel : Nat := 64
+
+abbrev BM := ReaderT BCtx MetaM
 
 def isConstNamed (e : Expr) (n : Name) : Bool := e.isConstOf n
 
@@ -563,6 +599,9 @@ mutual
 /-- `p = r`, both propositions. -/
 partial def bProp (p r : Expr) : BM (Option Expr) := do
   if ← withReducible (isDefEq p r) then return some (← mkEqRefl p)
+  -- a handler's bridge lemma (`@[smt_bridge]`)
+  for lem in (← getTheoryState).bridges do
+    if let some h ← bLemma lem p r then return some h
   -- the reading `X = True` / `X = False` (a translated `(= φ true)`)
   if let some (_, x, t) := r.eq? then
     if t.isConstOf ``True then
@@ -615,6 +654,10 @@ partial def bProp (p r : Expr) : BM (Option Expr) := do
   if p.isAppOfArity ``Ne 3 then
     let some (α, a, b) := p.ne? | return none
     let _ := α
+    -- (`r` too: the condition of a reading's `dite`, `Int.toNat 5 ≠ 10`, t1_L455)
+    let r ← match r.ne? with
+      | some (_, a', b') => mkNot <$> mkEq a' b'
+      | none => pure r
     return ← bProp (mkNot (← mkEq a b)) r
   if let (some (a, b), some (_, a', b')) := (p.iff?, r.eq?) then
     let some h₁ ← bProp a a' | return none
@@ -622,6 +665,13 @@ partial def bProp (p r : Expr) : BM (Option Expr) := do
     let F ← withLocalDeclD `a propE fun a => withLocalDeclD `b propE fun b => do
       mkLambdaFVars #[a, b] (← mkEq a b)
     return some (← mkEqTrans (mkApp2 (mkConst ``iff_eq_eq') a b) (← mkCongr (← mkCongrArg F h₁) h₂))
+  -- a `Prop`-valued definition that the translation unfolded to expose a `∀` (`unfoldPiHead`, as
+  -- for the facts: `IsPerm xs ys` translated as `∀ a, cnt a xs = cnt a ys`): definitional
+  if r.isForall && !p.isForall && p.getAppFn.isConst then
+    let p' ← unfoldPiHead p
+    if p'.isForall then
+      let some h ← bProp p' r | return none
+      return some (← mkExpectedTypeHint h (← mkEq p r))
   match p, r with
   | .forallE n t b bi, .forallE _ t' b' _ =>
     if !b.hasLooseBVars && !b'.hasLooseBVars then
@@ -635,6 +685,14 @@ partial def bProp (p r : Expr) : BM (Option Expr) := do
       let some h₁ ← bProp t t' | return none
       let some h₂ ← bProp b b' | return none
       return some (← mkAppM ``implies_congr #[h₁, h₂])
+    -- `∀ h : P, Q h` over a proof, translated as `A → B`
+    if b.hasLooseBVars && !b'.hasLooseBVars then
+      if ← isProp t then
+        let some h₁ ← bProp t t' | return none
+        return ← withLocalDecl n bi t fun hp => do
+          let some h₂ ← bProp (b.instantiate1 hp) b' | return none
+          return some (mkApp6 (mkConst ``forall_prop_imp_eq) t t' b' (.lam n t b bi) h₁
+            (← mkLambdaFVars #[hp] h₂))
     let tw ← whnfR t
     if tw.isConstOf ``Bool && t'.isProp then
       -- a `Bool` binder reads as a `Prop` binder (`b ↦ decide a`)
@@ -658,6 +716,15 @@ partial def bProp (p r : Expr) : BM (Option Expr) := do
       return some (← mkAppM ``forall_congr_eq #[← mkLambdaFVars #[x] h])
   | _, _ =>
     -- `∃`
+    -- `∃ h : P, Q h` over a proof (`∃ h : i < l.length, l[i] = a`), translated as `A ∧ B`
+    if p.isAppOfArity ``Exists 2 && r.isAppOfArity ``And 2 then
+      let .lam n t b bi := p.getArg! 1 | return none
+      if ← isProp t then
+        let some h₁ ← bProp t (r.getArg! 0) | return none
+        return ← withLocalDecl n bi t fun hp => do
+          let some h₂ ← bProp (b.instantiate1 hp) (r.getArg! 1) | return none
+          return some (mkApp6 (mkConst ``exists_prop_and_eq) t (r.getArg! 0) (r.getArg! 1)
+            (.lam n t b bi) h₁ (← mkLambdaFVars #[hp] h₂))
     if p.isAppOfArity ``Exists 2 && r.isAppOfArity ``Exists 2 then
       let .lam n t b bi := p.getArg! 1 | return none
       let .lam _ t' b' _ := r.getArg! 1 | return none
@@ -676,7 +743,14 @@ partial def bProp (p r : Expr) : BM (Option Expr) := do
       return ← withLocalDecl n bi t fun x => do
         let some h ← bProp (b.instantiate1 x) (b'.instantiate1 x) | return none
         return some (← mkAppM ``exists_congr_eq #[← mkLambdaFVars #[x] h])
-    bCongr p r
+    if p.isAppOfArity ``dite 5 && r.isAppOfArity ``ite 5 then
+      return ← bDiteIte p r
+    -- (a `Prop`-valued application with a proof argument, read as a `dite`: `bTerm`)
+    if r.isAppOfArity ``dite 5 && !p.isAppOf ``dite then
+      if let some h ← bTerm p r then return some h
+    if let some h ← bInline p r then return some h
+    if let some h ← bCongr p r then return some h
+    bUnfold p r
 
 /-- `(b = true) = r` for a `Bool` term `b` and a proposition `r`. -/
 partial def bBool (b r : Expr) : BM (Option Expr) := do
@@ -701,9 +775,13 @@ partial def bBool (b r : Expr) : BM (Option Expr) := do
     let some h₁ ← bBool x rx | return none
     let some h₂ ← bBool y ry | return none
     return some (← mkAppM ``bor_lift #[h₁, h₂])
-  | (``Decidable.decide, #[q, _]) =>
+  | (``Decidable.decide, #[q, inst]) =>
     let some h ← bProp q r | return none
-    return some (← mkAppM ``decide_lift #[h])
+    -- (the term's own instance: a synthesised one, e.g. `instDecidableEqInt` for
+    -- `Classical.propDecidable (x = y)`, or `instDecidableOr` under `open Classical`, is not
+    -- definitionally the same, and the kernel rejects the proof — Veil's FloodSet
+    -- `advanceRound_same_seen_if_synced`, `Tests/ProofReconBridge.lean`)
+    return some (mkApp4 (mkConst ``decide_lift) q r inst h)
   | (``ite, #[_, c, inst, x, y]) =>
     unless r.isAppOfArity ``ite 5 do return none
     let #[_, c', inst', x', y'] := r.getAppArgs | return none
@@ -715,7 +793,10 @@ partial def bBool (b r : Expr) : BM (Option Expr) := do
     let some (_, rx, ry) := r.eq? | return none
     let some h₁ ← bTerm x rx | return none
     let some h₂ ← bTerm y ry | return none
-    try return some (← mkAppM ``beq_lift #[h₁, h₂]) catch _ => return none
+    -- (the term's `BEq` instance, as for `decide`)
+    let #[α, inst, _, _] := b.getAppArgs | return none
+    try return some (← mkAppOptM ``beq_lift #[α, inst, none, none, none, none, none, h₁, h₂])
+    catch _ => return none
   | _ => return none
 
 /-- `(↑n : Int) = r` for a `Nat` term `n`. -/
@@ -732,7 +813,7 @@ partial def bNat (n r : Expr) : BM (Option Expr) := do
   -- `↑(Int.toNat x)` with the guard `x ≥ 0`
   if n.isAppOfArity ``Int.toNat 1 then
     if let .fvar x := n.getArg! 0 then
-      if let some g := (← read)[x]? then
+      if let some g := (← read).guards[x]? then
         if ← withReducible (isDefEq (n.getArg! 0) r) then return some (mkApp2 (mkConst ``toNat_guard) (n.getArg! 0) g)
   let two (lem : Name) (a b : Expr) (k : Expr → Expr → Bool) : BM (Option Expr) := do
     let some (ra, rb) := (do
@@ -805,20 +886,74 @@ partial def bTerm (e r : Expr) : BM (Option Expr) := do
             if let some h₂ ← bTerm (e.getArg! 5) (el.getArg! 5) then
               if let some pf ← (try some <$> mkAppM lem #[h₁, h₂] catch _ => pure none) then
                 return some pf
+  -- a `dite` whose branches use the condition only in proof arguments, read as an `ite`
+  if e.isAppOfArity ``dite 5 && r.isAppOfArity ``ite 5 then
+    return ← bDiteIte e r
   -- the reading of an application with a proof argument: `if h : c then t h else d`, with `c`
   -- from the type of `e`'s proof argument
   if r.isAppOfArity ``dite 5 && !e.isAppOf ``dite then
     let #[ty, c, inst, t, el] := r.getAppArgs | return none
+    -- (the proof arguments with their types as the function expects them: `hn : 1 ≤ n` as
+    -- `0 < n` in `⟨n, hn⟩ : {n // 0 < n}`, gt_subtype_forall_defeq)
+    let mut fty ← inferType e.getAppFn
+    let mut pas : Array (Expr × Expr) := #[]
     for a in e.getAppArgs do
-      unless ← isProof a do continue
-      let some h₁ ← bProp (← inferType a) c | continue
-      let hc := mkApp4 (mkConst ``Eq.mp [Level.zero]) (← inferType a) c h₁ a
+      fty ← whnf fty
+      let .forallE _ d b _ := fty | break
+      if ← isProof a then pas := pas.push (a, d.headBeta)
+      fty := b.instantiate1 a
+    for (a, aTy) in pas do
+      let some (aTy, h₁) ← (do
+          if let some h ← bProp aTy c then return some (aTy, h)
+          let aTy' ← inferType a
+          if let some h ← bProp aTy' c then return some (aTy', h)
+          return none) | continue
+      let hc := mkApp4 (mkConst ``Eq.mp [Level.zero]) aTy c h₁ a
       let some h₂ ← bTerm e (t.beta #[hc]) | continue
       let u ← getLevel ty
       let dp := mkAppN (mkConst ``dif_pos [u]) #[c, inst, hc, ty, t, el]
       return some (← mkEqTrans h₂ (← mkEqSymm dp))
     return none
-  bCongr e r
+  if let some h ← bInline e r then return some h
+  if let some h ← bCongr e r then return some h
+  bUnfold e r
+
+/-- `dite c t e = ite c' T E` (`dite_ite_lift`): the branches bridged under their hypotheses. -/
+partial def bDiteIte (e r : Expr) : BM (Option Expr) := do
+  let #[α, c, hc, t, el] := e.getAppArgs | return none
+  let #[_, c', hc', T, E] := r.getAppArgs | return none
+  let some h₁ ← bProp c c' | return none
+  let some h₂ ← withLocalDeclD `h c fun h => do
+    let some q ← bAny (t.beta #[h]) T | return none
+    return some (← mkLambdaFVars #[h] q) | return none
+  let some h₃ ← withLocalDeclD `h (mkNot c) fun h => do
+    let some q ← bAny (el.beta #[h]) E | return none
+    return some (← mkLambdaFVars #[h] q) | return none
+  let u ← getLevel α
+  return some (mkAppN (mkConst ``dite_ite_lift [u]) #[α, c, c', hc, hc', t, el, T, E, h₁, h₂, h₃])
+
+/-- `e = r` for an application `e` that the translation unfolded by an `@[smt_inline]` equation
+(`theoryApp?`: `iabs x` translated as its `if`): the equation `e = rhs` (or `e ↔ rhs`), then
+`rhs` bridged to `r`. Only the equations the translation used (`BCtx.inlines`). -/
+partial def bInline (e r : Expr) : BM (Option Expr) := do
+  let ctx ← read
+  if ctx.fuel == 0 || ctx.inlines.isEmpty then return none
+  let some c := e.getAppFn.constName? | return none
+  if r.getAppFn.isConstOf c then return none
+  for eqn in ctx.inlines do
+    let lem ← mkConstWithFreshMVarLevels eqn
+    let (xs, _, body) ← forallMetaTelescopeReducing (← inferType lem)
+    let some (lhs, rhs, isIff) := (body.eq?.map fun (_, l, r) => (l, r, false)) <|>
+        (body.iff?.map fun (l, r) => (l, r, true)) | continue
+    unless lhs.getAppFn.isConstOf c do continue
+    unless ← isDefEq lhs e do continue
+    let pf ← instantiateMVars (mkAppN lem xs)
+    let rhs ← instantiateMVars rhs
+    if pf.hasExprMVar || rhs.hasExprMVar then continue
+    let h₁ ← if isIff then mkPropExt pf else pure pf
+    let some h₂ ← withReader ({ · with fuel := ctx.fuel - 1 }) (bAny rhs.headBeta r) | continue
+    return some (← mkEqTrans h₁ h₂)
+  return none
 
 /-- Congruence: the same head, the arguments bridged (instances of `ite` may differ). -/
 partial def bCongr (p r : Expr) : BM (Option Expr) := do
@@ -829,6 +964,28 @@ partial def bCongr (p r : Expr) : BM (Option Expr) := do
   unless as.size == bs.size && as.size > 0 && ((f.isConst && g.isConst && f.constName! == g.constName!) || (f.isFVar && f == g)) do
     return none
   unless ← withReducible (isDefEq f g) do return none
+  -- proof arguments, whose types depend on the other arguments (`⟨n, h⟩`, `xs[i]'h`,
+  -- `l.getLast h`): the congruence theorem of `f` with the proofs cast (`mkCongrSimp?`; the
+  -- right-hand side's proofs differ from `r`'s only up to proof irrelevance)
+  if f.isConst && (← as.anyM fun a => isProof a) then
+    if let some thm ← (try mkCongrSimp? f catch _ => pure none) then
+      if thm.argKinds.size == as.size then
+        let mut args := #[]
+        for i in [0:as.size] do
+          match thm.argKinds[i]! with
+          | .fixed =>
+            unless ← withReducible (isDefEq as[i]! bs[i]!) do return none
+            args := args.push as[i]!
+          | .fixedNoParam => pure ()
+          | .eq =>
+            if ← withReducible (isDefEq as[i]! bs[i]!) then
+              args := args.push as[i]! |>.push as[i]! |>.push (← mkEqRefl as[i]!)
+            else
+              let some h ← bAny as[i]! bs[i]! | return none
+              args := args.push as[i]! |>.push bs[i]! |>.push h
+          | .cast => args := args.push as[i]!
+          | _ => return none
+        return some (mkAppN thm.proof args)
   if f.isConstOf ``ite && as.size == 5 then
     let some hc ← bProp as[1]! bs[1]! | return none
     let some ha ← bAny as[3]! bs[3]! | return none
@@ -844,6 +1001,60 @@ partial def bCongr (p r : Expr) : BM (Option Expr) := do
       acc ← mkCongr acc h
   return some acc
 
+/-- `p = r` by the bridge lemma `lem : ∀ xs, lhs = rhs` (`↔`): `lhs` unified with `p`, then
+`rhs = r`. -/
+partial def bLemma (lem : Name) (p r : Expr) : BM (Option Expr) := do
+  let s : Meta.SavedState ← (saveState : MetaM _)
+  try
+    let c ← mkConstWithFreshMVarLevels lem
+    let (ms, _, ty) ← forallMetaTelescopeReducing (← inferType c)
+    let (lhs, rhs, isIff) ← match ty.eq?, ty.iff? with
+      | some (_, l, r), _ => pure (l, r, false)
+      | none, some (l, r) => pure (l, r, true)
+      | none, none => s.restore; return none
+    unless ← isDefEq lhs p do s.restore; return none
+    for m in ms do
+      if !(← m.mvarId!.isAssigned) then
+        let mty ← instantiateMVars (← inferType m)
+        if (← isClass? mty).isSome then
+          let some i ← synthInstance? mty | s.restore; return none
+          unless ← isDefEq m i do s.restore; return none
+    let h₁ ← instantiateMVars (mkAppN c ms)
+    if h₁.hasMVar then s.restore; return none
+    let rhs ← instantiateMVars rhs
+    let h₁ ← if isIff then mkPropExt h₁ else pure h₁
+    let some h₂ ← bProp rhs r | s.restore; return none
+    return some (← mkEqTrans h₁ h₂)
+  catch _ => s.restore; return none
+
+/-- `e = r` through one δ-step of the non-recursive definition at the head of `e` or `r`: a
+predicate of the fact that the translation unfolded (`MSet.Sub s t` ↦ `∀ y, mem y s → mem y t`),
+a reading defined by the user (`@[smt_reading]`). The last resort of `bProp`/`bTerm`. -/
+partial def bUnfold (e r : Expr) : BM (Option Expr) := do
+  -- (the reading's side first: its definitions are the user's, e.g. `@[smt_reading]`)
+  for lhs in [false, true] do
+    let x := if lhs then e else r
+    let .const c _ := x.getAppFn | continue
+    let some (.defnInfo info) := (← getEnv).find? c | continue
+    -- (only a reading defined by the user, and on the fact's side a predicate: not instances or
+    -- class methods, and not every definition at every failed node)
+    if lhs then
+      if (← getEnv).isProjectionFn c || isInstanceCore (← getEnv) c then continue
+      unless ← isProp x do continue
+    else
+      unless (← getTheoryState).readings.any fun _ rs => rs.any fun r => r.isDef && r.const == c do
+        continue
+    -- (non-recursive: no structural or well-founded recursion, no self-reference)
+    if info.value.find? (fun y => match y with
+        | .const n _ => n == c || n == ``WellFounded.fix || (n matches .str _ "brecOn")
+        | _ => false) |>.isSome then continue
+    let some x' ← (try unfoldDefinition? x catch _ => pure none) | continue
+    -- (β, and `match`es on constructors: a reading `match o with | some v => … | none => …`)
+    let x' ← whnfCore x'
+    let some h ← (if lhs then bAny x' r else bAny e x') | continue
+    return some (← mkExpectedTypeHint h (← mkEq e r))
+  return none
+
 /-- `e = r` (same type): `bProp` for propositions, `bTerm` otherwise; lambdas by `funext`. -/
 partial def bAny (e r : Expr) : BM (Option Expr) := do
   if let (.lam n t b bi, .lam _ t' b' _) := (e, r) then
@@ -857,7 +1068,7 @@ end
 /-- A proof of `r` (the reading of a translated fact, `∀ xs, guards ∧ premises → body`) from
 `pf : p` (the fact `∀ vs, premises → body`, with `Nat` binders): the binders instantiated by
 `Int.toNat x`, the guards `x ≥ 0` used by the cast lemmas. -/
-partial def bridgeFact (pf p r : Expr) : MetaM (Option Expr) := do
+partial def bridgeFact (pf p r : Expr) (inlines : Array Name := #[]) : MetaM (Option Expr) := do
   forallTelescope p fun vs pbody => do
     let some (vals, props) ← splitTelescope vs pbody | return none
     unless props.size == vs.size - vals.size do return none
@@ -904,7 +1115,10 @@ partial def bridgeFact (pf p r : Expr) : MetaM (Option Expr) := do
         let mut guards : Std.HashMap FVarId Expr := {}
         for j in [0:nGuards] do
           guards := guards.insert xs[natIdx[j]!]!.fvarId! comps[j]!
-        let inst := fun (e : Expr) => e.replaceFVars vals args
+        -- (the premises too, by their proofs: a later premise or the body may mention one, as a
+        -- proof argument: `List.getElem_cons`'s `(w : i < (a :: l).length) → (a :: l)[i]'w = …`)
+        let mut repF := vals
+        let mut repV := args
         -- the premises, from the conjuncts (backwards along their bridges), in the order of the
         -- telescope
         let mut pfApp := pf
@@ -915,20 +1129,24 @@ partial def bridgeFact (pf p r : Expr) : MetaM (Option Expr) := do
             pfApp := mkApp pfApp args[vi]!
             vi := vi + 1
           else
-            let pj := inst (← inferType v)
+            let pj := (← inferType v).replaceFVars repF repV
             let cj ← inferType comps[nGuards + j]!
-            let some h ← (bProp pj cj).run guards | return none
-            pfApp := mkApp pfApp (mkApp4 (mkConst ``Eq.mpr [Level.zero]) pj cj h comps[nGuards + j]!)
+            let some h ← (bProp pj cj).run { guards, inlines } | return none
+            let pv := mkApp4 (mkConst ``Eq.mpr [Level.zero]) pj cj h comps[nGuards + j]!
+            pfApp := mkApp pfApp pv
+            repF := repF.push v
+            repV := repV.push pv
             j := j + 1
-        let pb := inst pbody
-        let some h ← (bProp pb body').run guards | return none
+        let pb := pbody.replaceFVars repF repV
+        let some h ← (bProp pb body').run { guards, inlines } | return none
         return some (← mkLambdaFVars #[hc] (mkApp4 (mkConst ``Eq.mp [Level.zero]) pb body' h pfApp))
 
 /-- A proof of `r` from `pf : p`. -/
 def bridge (pf p r : Expr) : PM (Option Expr) := do
-  if let some h ← inCtx (try (bProp p r).run {} catch _ => pure none) then
+  let inlines := (← read).st.usedInlines
+  if let some h ← inCtx (try (bProp p r).run { inlines } catch _ => pure none) then
     return some (mkApp4 (mkConst ``Eq.mp [Level.zero]) p r h pf)
-  if let some q ← inCtx (try bridgeFact pf p r catch _ => pure none) then
+  if let some q ← inCtx (try bridgeFact pf p r inlines catch _ => pure none) then
     if ← inCtx (try isDefEq (← inferType q) r catch _ => pure false) then return some q
   trace[smgmt.proof] "bridge by tactic: {← ppE p} TO {← ppE r}"
   -- (`smt.proofFallback false`: no tactics at all, for tests)
@@ -1037,12 +1255,39 @@ def arithTypeOf? (e : Expr) : Option Expr :=
       x.isAppOfArity ``HMul.hMul 6 || x.isAppOfArity ``HSub.hSub 6) && isNum (x.getArg! 0)).map
     (·.getArg! 0)
 
+/-- The value of a closed rational constant: numerals, `-`, `/`, `*`, `+`, `-`, casts of
+integer numerals. -/
+partial def ratValue? (e : Expr) : Option Rat :=
+  match e.getAppFnArgs with
+  | (``OfNat.ofNat, #[_, n, _]) => (n.rawNatLit?).map fun k => (k : Rat)
+  | (``Neg.neg, #[_, _, a]) => (ratValue? a).map (- ·)
+  | (``HDiv.hDiv, #[_, _, _, _, a, b]) => do
+    let x ← ratValue? a; let y ← ratValue? b; if y == 0 then none else some (x / y)
+  | (``HMul.hMul, #[_, _, _, _, a, b]) => do return (← ratValue? a) * (← ratValue? b)
+  | (``HAdd.hAdd, #[_, _, _, _, a, b]) => do return (← ratValue? a) + (← ratValue? b)
+  | (``HSub.hSub, #[_, _, _, _, a, b]) => do return (← ratValue? a) - (← ratValue? b)
+  -- (not through `Int`'s division, which rounds)
+  | (``Int.cast, #[_, _, a]) => if (a.find? (·.isAppOf ``HDiv.hDiv)).isSome then none else ratValue? a
+  | _ => none
+
 /-- A proof of `goal` by `decide` (checked: the kernel would evaluate it to `true`). -/
 def decideProof? (goal : Expr) : MetaM (Option Expr) := do
   if goal.hasMVar || goal.hasFVar then return none
   try
     let dec ← mkDecide goal
-    unless ← withDefault (isDefEq (← whnfD dec) (mkConst ``true)) do return none
+    unless ← withDefault (isDefEq (← whnfD dec) (mkConst ``true)) do
+      -- (`Rat`'s order does not evaluate in `whnf` (well-founded `gcd`): a comparison of `Rat`
+      -- constants is evaluated here, by their values, and its `decide` by the kernel)
+      let cmp? : Option Bool := match goal.getAppFnArgs with
+        | (``LT.lt, #[t, _, a, b]) | (``GT.gt, #[t, _, b, a]) =>
+          if t.isConstOf ``Rat then do return decide ((← ratValue? a) < (← ratValue? b)) else none
+        | (``LE.le, #[t, _, a, b]) | (``GE.ge, #[t, _, b, a]) =>
+          if t.isConstOf ``Rat then do return decide ((← ratValue? a) ≤ (← ratValue? b)) else none
+        | _ => none
+      unless cmp? == some true do return none
+      let inst ← synthInstance (mkApp (mkConst ``Decidable) goal)
+      return some (mkApp3 (mkConst ``of_decide_eq_true) goal inst
+        (mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``Bool.true)))
     return some (← mkDecideProof goal)
   catch _ => return none
 
@@ -1153,20 +1398,6 @@ def ringExprToExpr : Lean.Grind.CommRing.Expr → Expr
   | .mul a b => mkApp2 (mkConst ``Lean.Grind.CommRing.Expr.mul) (ringExprToExpr a) (ringExprToExpr b)
   | .pow a k => mkApp2 (mkConst ``Lean.Grind.CommRing.Expr.pow) (ringExprToExpr a) (toExpr k)
 
-/-- The value of a closed rational constant: numerals, `-`, `/`, `*`, `+`, `-`, casts of
-integer numerals. -/
-partial def ratValue? (e : Expr) : Option Rat :=
-  match e.getAppFnArgs with
-  | (``OfNat.ofNat, #[_, n, _]) => (n.rawNatLit?).map fun k => (k : Rat)
-  | (``Neg.neg, #[_, _, a]) => (ratValue? a).map (- ·)
-  | (``HDiv.hDiv, #[_, _, _, _, a, b]) => do
-    let x ← ratValue? a; let y ← ratValue? b; if y == 0 then none else some (x / y)
-  | (``HMul.hMul, #[_, _, _, _, a, b]) => do return (← ratValue? a) * (← ratValue? b)
-  | (``HAdd.hAdd, #[_, _, _, _, a, b]) => do return (← ratValue? a) + (← ratValue? b)
-  | (``HSub.hSub, #[_, _, _, _, a, b]) => do return (← ratValue? a) - (← ratValue? b)
-  | (``Int.cast, #[_, _, a]) => (ratValue? a)
-  | _ => none
-
 /-- Quote a linear `Rat` term into `Lin.E` (as data, for the check, and as an `Expr`, whose
 constants are the original subterms); non-linear subterms are atoms. -/
 partial def quoteLin (e : Expr) (atoms : IO.Ref (Array Expr)) : MetaM (Lin.E × Expr) := do
@@ -1227,6 +1458,105 @@ def polyEqProof? (a b ty : Expr) : MetaM (Option Expr) := do
   -- (the kernel checks that the denotations are `a` and `b`, and evaluates the normaliser)
   return some (← mkExpectedTypeHint pf (← mkEq a b))
 
+/-- `arith_poly_norm_rel` with `Rat` factors and a relation at `Int` on either side (`cE`:
+`(x₁ ◇ x₂) = (y₁ ◇ y₂)`, the premise `h : cx * ↑(x₁ - x₂) = cy * (y₁ - y₂)`, CPC's `to_real`
+around an `Int` difference): `(x₁ ◇ x₂) = (↑x₁ ◇ ↑x₂)` (`Arith.cast_rel_*`), the premise
+rewritten into `cx * (↑x₁ - ↑x₂) = …` (`Arith.mul_cast_sub`), then the lemmas `cands` at `Rat`. -/
+def polyNormRelCast? (cE prem h : Expr) (cands : Array Name) : MetaM (Option Expr) := do
+  let some (_, l, r) := cE.eq? | return none
+  let some (_, pa, pb) := prem.eq? | return none
+  -- (relation, side of the premise) ↦ (relation at `Rat`, its proof, side, its proof)
+  let side (rel s : Expr) : MetaM (Option (Expr × Expr × Expr × Expr)) := do
+    let (kind, a, b) ← match rel.getAppFnArgs with
+      | (``LE.le, #[t, _, a, b]) => pure (if t == intE then some "le" else none, a, b)
+      | (``LT.lt, #[t, _, a, b]) => pure (if t == intE then some "lt" else none, a, b)
+      | (``GE.ge, #[t, _, a, b]) => pure (if t == intE then some "ge" else none, a, b)
+      | (``GT.gt, #[t, _, a, b]) => pure (if t == intE then some "gt" else none, a, b)
+      | (``Eq, #[t, a, b]) => pure (if t == intE then some "eq" else none, a, b)
+      | _ => return none
+    let some kind := kind | return some (rel, ← mkEqRefl rel, s, ← mkEqRefl s)
+    unless s.isAppOfArity ``HMul.hMul 6 do return none
+    let c := s.getArg! 4
+    let eqS := mkApp3 (mkConst ``Arith.mul_cast_sub) a b c
+    let .some (_, s₀, s') := (← inferType eqS).eq? | return none
+    unless ← isDefEq s₀ s do return none
+    let eqR := mkApp2 (mkConst (Name.str `Smgmt.Proof.Arith s!"cast_rel_{kind}")) a b
+    let some (_, _, rel') := (← inferType eqR).eq? | return none
+    return some (rel', eqR, s', eqS)
+  let some (l', el, pa', ea) ← side l pa | return none
+  let some (r', er, pb', eb) ← side r pb | return none
+  if l' == l && r' == r then return none
+  -- `cx * (↑x₁ - ↑x₂) = cy * (…)`
+  let h' ← mkEqTrans (← mkEqTrans (← mkEqSymm ea) h) eb
+  let h' ← mkExpectedTypeHint h' (← mkEq pa' pb')
+  let cE' ← mkEq l' r'
+  for lem in cands do
+    if let some pf ← applyLemma lem cE' #[h'] (some ratE) then
+      -- `(x₁ ◇ x₂) = (↑x₁ ◇ ↑x₂) = (↑y₁ ◇ ↑y₂) = (y₁ ◇ y₂)`
+      return some (← mkExpectedTypeHint (← mkEqTrans (← mkEqTrans el pf) (← mkEqSymm er)) cE)
+  trace[smgmt.proof] "poly_norm_rel (cast): no lemma for {cE'} from {← inferType h'}"
+  return none
+
+/-- `arith_mult_abs_comparison`: `F₁ … Fₙ ⊢ |t₁ ⋯ tₙ| ◇ |s₁ ⋯ sₙ|` (`|x|` read
+`if x < 0 then -x else x`), each `Fᵢ` either `|tᵢ| > |sᵢ|`, `|tᵢ| = |sᵢ|` or
+`|tᵢ| = |sᵢ| ∧ ¬tᵢ = 0`; the products left-nested, as the reading of `*`. One factor at a time
+(`Arith.abs_cmp_*`): `|P| ◇ |Q|` and `Fᵢ` give `|P tᵢ| ◇' |Q sᵢ|`. `prems`: (reading, proof). -/
+def absComparison? (cE ty : Expr) (prems : Array (Expr × Expr)) : MetaM (Option Expr) := do
+  let suf := if ty == intE then "_int" else if ty == ratE then "_rat" else ""
+  if suf.isEmpty || prems.isEmpty then return none
+  let lem (n : String) : Name := Name.str `Smgmt.Proof.Arith s!"abs_cmp_{n}{suf}"
+  -- `@ite ty (x < 0) i (-x) x` ↦ (x, i)
+  let absOf? (e : Expr) : Option (Expr × Expr) := match e.getAppFnArgs with
+    | (``ite, #[_, c, i, _, x]) => if c.isAppOfArity ``LT.lt 4 && c.getArg! 2 == x then some (x, i) else none
+    | _ => none
+  -- a premise ↦ (kind: 0 `>`, 1 `=`, 2 `= ∧ ¬t = 0`, 3 `= ∧ ¬s = 0`; t, it, s, is)
+  let parse (e : Expr) : Option (Nat × Expr × Expr × Expr × Expr) := do
+    let (k, a, b) ← match e.getAppFnArgs with
+      | (``GT.gt, #[_, _, a, b]) => some (0, a, b)
+      | (``Eq, #[_, a, b]) => some (1, a, b)
+      | (``And, #[l, r]) => do
+        let (_, a, b) ← l.eq?
+        let (_, z, _) ← (← r.not?).eq?
+        some (if z == (← absOf? a).1 then 2 else 3, a, b)
+      | _ => none
+    let (t, it) ← absOf? a
+    let (s, is) ← absOf? b
+    return (k, t, it, s, is)
+  let some (_, l, r) := (if cE.isAppOfArity ``GT.gt 4 then some (cE.getArg! 0, cE.getArg! 2, cE.getArg! 3)
+    else cE.eq?) | return none
+  let some (_, iT) := absOf? l | return none
+  let some (_, iS) := absOf? r | return none
+  let some (k₀, P₀, iP₀, Q₀, iQ₀) := parse prems[0]!.1 | return none
+  -- (the accumulated comparison: `>` or `=`)
+  let gt := k₀ == 0
+  let mut acc ← if k₀ ≥ 2 then mkAppM ``And.left #[prems[0]!.2] else pure prems[0]!.2
+  let mut P := P₀; let mut iP := iP₀; let mut Q := Q₀; let mut iQ := iQ₀
+  let zero ← mkNumeral ty 0
+  for i in [1:prems.size] do
+    let some (k, t, it, s, is) := parse prems[i]!.1 | return none
+    let last := i + 1 == prems.size
+    let Pt ← mkAppM ``HMul.hMul #[P, t]
+    let Qs ← mkAppM ``HMul.hMul #[Q, s]
+    let cls (x : Expr) : MetaM Expr := do
+      return mkApp (mkConst ``Classical.propDecidable) (← mkAppM ``LT.lt #[x, zero])
+    let iPt ← if last then pure iT else cls Pt
+    let iQs ← if last then pure iS else cls Qs
+    let (n, h₂) ← match gt, k with
+      | true, 0 => pure ("gt_gt", prems[i]!.2)
+      | true, 2 => pure ("gt_eq", prems[i]!.2)
+      | true, 3 => pure ("gt_eq'", prems[i]!.2)
+      | false, 1 => pure ("eq_eq", prems[i]!.2)
+      | false, _ + 2 => pure ("eq_eq", ← mkAppM ``And.left #[prems[i]!.2])
+      | _, _ => return none
+    acc := mkAppN (mkConst (lem n)) #[P, Q, t, s, iP, iQ, it, is, iPt, iQs, acc, h₂]
+    P := Pt; iP := iPt; Q := Qs; iQ := iQs
+  -- (the lemmas' arguments are not checked by `mkAppN`: here, before the kernel)
+  try check acc catch _ => trace[smgmt.proof] "abs comparison: ill-typed"; return none
+  unless ← isDefEq (← inferType acc) cE do
+    trace[smgmt.proof] "abs comparison: {← inferType acc} ≠ {cE}"
+    return none
+  return some (← mkExpectedTypeHint acc cE)
+
 /-- `h : ¬(F₁ ∧ … ∧ Fₙ)` (`a` the conjunction, right-nested) ↦ `¬F₁ ∨ … ∨ ¬Fₙ` -/
 partial def notAndOr (h a : Expr) (n : Nat) : MetaM Expr := do
   if n ≤ 1 then return h
@@ -1237,6 +1567,151 @@ partial def notAndOr (h a : Expr) (n : Nat) : MetaM Expr := do
   let rest ← withLocalDeclD `h (mkNot y) fun z => do mkLambdaFVars #[z] (← notAndOr z y (n - 1))
   let .forallE _ _ restC _ ← inferType rest | throwError "smt proof: not_and"
   return mkApp5 (mkConst ``Or.imp_right) (mkNot y) restC (mkNot x) rest h'
+
+/-! ### Theory steps (sets, arrays)
+
+The readings of set and array operators are the user's Lean operations (`Read.lean`, "Theory
+operators"), whose properties only the theory's own lemmas know: a theory step (a RARE rewrite
+`sets-union-member`, `array-read-over-write`, …, or a theory lemma `arrays_read_over_write`) is
+proved definitionally, or by `Meta.simp` with the default simp set, the theory's `replay` rules
+and inline equations, its premises, AC of `∧`/`∨` and extensionality: an equation of sets / arrays
+`A = B` becomes `∀ x, mem x A = mem x B` / `∀ i, A[i] = B[i]` when the type unfolds to a function
+type and membership / read to application (`theoryExt?`, by `funext`, checked). A type without
+extensionality (`Std.HashMap`) gets no such rewrite, and steps that need it fail (correctly: they
+may be false for it). -/
+
+/-- A rule of cvc5's theories of sets and arrays (rewrites and lemmas). -/
+def theoryRule? (rule : String) : Bool :=
+  rule.startsWith "sets-" || rule.startsWith "sets_" || rule.startsWith "array-" ||
+    rule.startsWith "arrays_" || rule.startsWith "arrays-"
+
+/-- For a set / array type `T`: its membership / read as `f : T → α → β` (`fun A x => mem x A`,
+`fun A i => select A i`) and extensionality `∀ A B, (∀ x, f A x = f B x) → A = B`, by `funext`
+when `T` unfolds to `α → β` and `f A x` to `A x` (type-checked). -/
+def theoryExt? (T : Expr) : MetaM (Option (Expr × Expr)) := do
+  let Tw ← whnfD T
+  let .forallE _ α β _ := Tw | return none
+  if β.hasLooseBVars then return none
+  for (op, sets) in [("set.member", true), ("select", false)] do
+    let r? ← withLocalDeclD `A T fun A => withLocalDeclD `x α fun x => do
+      let some e ← directReading op (if sets then #[x, A] else #[A, x]) | return none
+      return some (← mkLambdaFVars #[A, x] e)
+    let some f := r? | continue
+    let ext? ← withLocalDeclD `A T fun A => withLocalDeclD `B T fun B => do
+      let hTy ← withLocalDeclD `x α fun x => do
+        mkForallFVars #[x] (← mkEq (f.beta #[A, x]) (f.beta #[B, x]))
+      withLocalDeclD `h hTy fun h => do
+        let u ← getLevel α
+        let v ← getLevel β
+        let fe := mkAppN (mkConst ``funext [u, v]) #[α, .lam `x α β .default, A, B, h]
+        try
+          Meta.check fe
+          unless ← isDefEq (← inferType fe) (← mkEq A B) do return none
+          return some (← mkLambdaFVars #[A, B, h] fe)
+        catch _ => return none
+    if let some ext := ext? then return some (f, ext)
+  return none
+
+/-- `sets_ext` / `arrays_ext`: `¬A = B ⊢ ¬ mem k A = mem k B` (`select A k`), `k` the skolem
+`ε x, ¬ mem x A = mem x B` (`deq_diff_ne`). -/
+def extStep (cE : Expr) (prems : Array (Nat × Expr)) : PM (Option Expr) := do
+  let #[(pN, h)] := prems | return none
+  let some pe := (← rd pN).not? | return none
+  let some (T, A, B) := pe.eq? | return none
+  inCtx do
+    let some (f, ext) ← theoryExt? T | return none
+    let .forallE _ α _ _ ← whnfD T | return none
+    let some el ← arbitraryTerm α | return none
+    let u ← getLevel α
+    let inst := mkApp2 (mkConst ``Nonempty.intro [u]) α el
+    let fa ← withLocalDeclD `x α fun x => do mkLambdaFVars #[x] (f.beta #[A, x])
+    let fb ← withLocalDeclD `x α fun x => do mkLambdaFVars #[x] (f.beta #[B, x])
+    let extAB := mkApp2 ext A B
+    let pf ← mkAppOptM ``deq_diff_ne #[α, none, inst, pe, fa, fb, extAB, h]
+    return some (← mkExpectedTypeHint pf cE)
+
+/-- The types of the equations in `e` that are not propositions or numbers (candidates for
+`theoryExt?`). -/
+partial def collectEqTypes (e : Expr) (acc : Array Expr := #[]) : Array Expr :=
+  let acc := match e.eq? with
+    | some (T, _, _) =>
+      if T.isProp || T.isConstOf ``Int || T.isConstOf ``Rat || T.isConstOf ``Bool ||
+          T.isConstOf ``Nat || T.hasLooseBVars || acc.contains T then acc
+      else acc.push T
+    | none => acc
+  match e with
+  | .app f a => collectEqTypes a (collectEqTypes f acc)
+  | .lam _ t b _ | .forallE _ t b _ => collectEqTypes b (collectEqTypes t acc)
+  | .letE _ t v b _ => collectEqTypes b (collectEqTypes v (collectEqTypes t acc))
+  | .mdata _ b => collectEqTypes b acc
+  | _ => acc
+
+/-- Basic logic for the first `simp` of a theory step. -/
+def theoryLogicLemmas : List Name :=
+  [``eq_self, ``ite_true, ``ite_false, ``ite_self, ``or_false, ``false_or, ``or_true, ``true_or,
+   ``and_true, ``true_and, ``and_false, ``false_and, ``not_true_eq_false, ``not_false_eq_true,
+   ``eq_iff_iff, ``iff_self, ``or_iff_right_iff_imp, ``or_iff_left_iff_imp,
+   ``and_iff_left_iff_imp, ``and_iff_right_iff_imp, ``beq_self_eq_true, ``beq_iff_eq,
+   ``implies_true, ``forall_const, ``Option.some.injEq, ``ne_eq, ``and_self, ``or_self,
+   ``true_implies, ``false_implies, ``imp_self, ``iff_true, ``true_iff]
+
+/-- A theory step (`theoryRule?`): definitionally, or by `Meta.simp` (see above). -/
+def theoryStep (cE : Expr) (prems : Array (Nat × Expr)) : PM (Option Expr) := do
+  if let some (_, a, b) := cE.eq? then
+    if ← inCtx (try withDefault (isDefEq a b) catch _ => pure false) then
+      return some (← inCtx (do mkExpectedTypeHint (← mkEqRefl a) cE))
+  let st := (← read).st
+  let premEs ← prems.mapM fun (n, _) => rd n
+  inCtx do
+    try
+      -- the theory's lemmas, the premises and extensionality (`extra`), first with basic logic
+      -- only, then with the default simp set (whose own lemmas about the operations can get in
+      -- the way: `Std.HashMap`'s `getElem?_insert_self` and `getElem?_eq_some_iff` before
+      -- `getElem?_insert`)
+      let mut extra : SimpTheorems := {}
+      -- (the readings defined by the user unfold to the operations its lemmas are about)
+      for (_, rs) in (← getTheoryState).readings.toList do
+        for r in rs do
+          if r.isDef then extra ← try extra.addDeclToUnfold r.const catch _ => pure extra
+      for l in (st.replayRules ++ st.usedInlines).toList ++ (← getSmtReplayLemmas).toList ++
+          [``or_comm, ``or_left_comm, ``and_comm, ``and_left_comm] do
+        extra ← try extra.addConst l catch _ => pure extra
+      -- the premises (`¬a = b` both ways)
+      for (pE, (_, h)) in premEs.zip prems do
+        extra ← extra.add (.other `smt_premise) #[] h
+        if let some e := pE.not? then
+          if let some (α, a, b) := e.eq? then
+            let u ← getLevel α
+            let hs := mkApp4 (mkConst ``ne_symm [u]) α a b h
+            extra ← extra.add (.other `smt_premise_symm) #[] hs
+      -- extensionality of the theory types of the equations
+      for T in collectEqTypes cE do
+        let some (f, ext) ← theoryExt? T | continue
+        let .forallE _ α β _ ← whnfD T | continue
+        let lem ← withLocalDeclD `A T fun A => withLocalDeclD `B T fun B => do
+          let rhs ← withLocalDeclD `x α fun x => do
+            mkForallFVars #[x] (← mkEq (f.beta #[A, x]) (f.beta #[B, x]))
+          let ty ← mkForallFVars #[A, B] (← mkEq (← mkEq A B) rhs)
+          let pf ← mkLambdaFVars #[A, B]
+            (mkAppN (mkConst ``ext_eq_of [← getLevel T, ← getLevel α, ← getLevel β]) #[T, α, β, f, ext, A, B])
+          mkExpectedTypeHint pf ty
+        extra ← extra.add (.other `smt_ext) #[] lem
+      let mut basic := extra
+      for l in theoryLogicLemmas do basic ← try basic.addConst l catch _ => pure basic
+      let simprocs ← Simp.getSimprocs
+      for thms in [#[basic], #[← getSimpTheorems, extra]] do
+        let ctx ← Simp.mkContext { contextual := true } (simpTheorems := thms)
+          (congrTheorems := ← getSimpCongrTheorems)
+        let (r, _) ← Lean.Meta.simp cE ctx (simprocs := #[simprocs])
+        if !r.expr.isTrue then
+          trace[smgmt.proof] "theory step: simp leaves {r.expr}"
+          continue
+        let pf := r.proof?.getD (mkApp2 (mkConst ``Eq.refl [1]) (mkSort 0) (mkConst ``True))
+        return some (mkApp2 (mkConst ``of_eq_true) cE pf)
+      return none
+    catch ex =>
+      trace[smgmt.proof] "theory step: {ex.toMessageData}"
+      return none
 
 /-- The reconstruction of a step by its rule (`none`: no reconstruction for this rule). `c`:
 conclusion node, `cE` its reading; `prems`: premise conclusion nodes with their proofs. -/
@@ -1496,6 +1971,10 @@ partial def ruleProof (rule : String) (c : Nat) (cE : Expr) (prems : Array (Nat 
         ``Arith.rel_gt_neg, ``Arith.rel_eq_neg, ``Arith.rel_eq_mixed, ``Arith.rel_eq_mixed'] else cands
     for l in cands do
       if let some pf ← inCtx (applyLemma l cE #[p 0] ty?) then return some pf
+    -- (an `Int` relation with `Rat` factors: cvc5 wraps its `x₁ - x₂` in `to_real`; the relation
+    -- is moved to `Rat` by the cast, `cx * ↑(x₁ - x₂)` becomes `cx * (↑x₁ - ↑x₂)`)
+    if ty? == some ratE then
+      if let some pf ← inCtx (polyNormRelCast? cE (← pe 0) (p 0) cands) then return some pf
     -- (casts `Int → Rat`: pushed in, in the premise and the conclusion, then the lemmas again)
     if let some pf ← (do
         let p0 ← pe 0
@@ -1551,6 +2030,10 @@ partial def ruleProof (rule : String) (c : Nat) (cE : Expr) (prems : Array (Nat 
     for l in lems do
       if let some pf ← inCtx (applyLemma l cE #[] ty?) then return some pf
     return none
+  | "arith_mult_abs_comparison" =>
+    let some ty := arithTypeOf? cE | return none
+    let ps ← prems.mapM fun (n, h) => do return (← rd n, h)
+    inCtx (absComparison? cE ty ps)
   | "int_tight_ub" | "int_tight_lb" =>
     let l := if rule == "int_tight_ub" then ``Arith.int_tight_ub else ``Arith.int_tight_lb
     inCtx (applyLemma l cE (prems.map (·.2)))
@@ -1568,12 +2051,13 @@ partial def ruleProof (rule : String) (c : Nat) (cE : Expr) (prems : Array (Nat 
     let ys ← ysN.mapM rd
     let lctx0 := (← read).lctx0
     let insts := (← read).localInsts
+    let target := (← read).target
     inCtx do
       let mut args := #[]
       for x in xs do
         if ys.contains x then args := args.push x
         else
-          let some w ← withLCtx lctx0 insts (arbitraryTerm (← inferType x)) | return none
+          let some w ← withLCtx lctx0 insts (elementOf target (← inferType x)) | return none
           args := args.push w
       let mp ← withLocalDeclD `hL l fun hL => do
         mkLambdaFVars #[hL] (← mkLambdaFVars ys (mkAppN hL args))
@@ -1792,7 +2276,8 @@ partial def ruleProof (rule : String) (c : Nat) (cE : Expr) (prems : Array (Nat 
   | "alpha_equiv" | "quant-merge-prenex" =>
     let some (_, a, _) := cE.eq? | return none
     return some (← inCtx (mkEqRefl a))
-  | _ => return none
+  | "sets_ext" | "arrays_ext" => extStep cE prems
+  | _ => if theoryRule? rule then theoryStep cE prems else return none
 
 /-! ## The replay -/
 
@@ -2224,6 +2709,40 @@ def recordStep (id : String) (c : Nat) (cE pr : Expr) : PM StepRes := do
   modify fun s => { s with results := s.results.insert id r }
   return r
 
+/-- The open scopes' assumptions that the locals of the reconstruction's context depend on
+(`sdeps`, `members`), for the locals added since the last call: a local depends on a scope's
+assumption if it is the assumption, or its type or value mentions (readings skipped) a local that
+depends on it, or it is `k` or `hk` of an `Exists.elim` whose `∃` proof mentions one. Each local
+is looked at once: linear in the size of the context. -/
+def scopeDeps : PM Unit := do
+  let lctx := (← getThe ReadState).lctx
+  let start := (← get).scanIdx
+  let mut n := 0
+  for i in [start:lctx.decls.size] do
+    let some d := lctx.decls[i]! | continue
+    if (← get).sdeps.contains d.fvarId then continue
+    n := n + 1
+    let skip := (← getThe ReadState).readPtrs
+    let st ← get
+    let fs : Std.HashSet FVarId ← match st.presetDeps[d.fvarId]? with
+      | some ds => pure (ds.foldl (fun (a : Std.HashSet FVarId) f => a.insert f) {})
+      | none => pure <| (d.value? true).elim (stepFVars skip d.type) fun v =>
+        (stepFVars skip v).fold (fun (a : Std.HashSet FVarId) f => a.insert f) (stepFVars skip d.type)
+    modify fun s => { s with fdeps := s.fdeps.insert d.fvarId fs.toArray, presetDeps := s.presetDeps.erase d.fvarId }
+    let fs : Std.HashSet FVarId := match st.elimOf[d.fvarId]? with
+      | some (hk, exFs) => (exFs.foldl (fun (a : Std.HashSet FVarId) f => a.insert f) fs).insert hk
+      | none => fs
+    let mut sd : Array FVarId := if st.scopeHs.contains d.fvarId then #[d.fvarId] else #[]
+    for f in fs do
+      if let some sf := st.sdeps[f]? then
+        for a in sf do
+          unless sd.contains a do sd := sd.push a
+    let sd' := sd
+    modify fun s => { s with
+      sdeps := s.sdeps.insert d.fvarId sd',
+      members := sd'.foldl (fun m a => if a == d.fvarId then m else m.alter a fun | some xs => some (xs.push d.fvarId) | none => some #[d.fvarId]) s.members }
+  modify fun s => { s with scanIdx := lctx.decls.size, scopeScanned := s.scopeScanned + n }
+
 mutual
 /-- Process the command with id `id` (and, first, the steps it depends on). -/
 partial def ensure (pf : CpcProof) (inputs : Std.HashMap Expr (Array Input)) (id : String) : PM Unit := do
@@ -2259,8 +2778,12 @@ partial def process (pf : CpcProof) (inputs : Std.HashMap Expr (Array Input)) (c
   | .assumePush id f =>
     let fE ← readProp f
     let n := (← getThe ReadState).lctx.numIndices
+    -- (no scope open: the locals so far depend on none, `scopeDeps` need not look at them)
+    if (← get).scopes.isEmpty then
+      let sz := (← getThe ReadState).lctx.decls.size
+      modify fun s => { s with scanIdx := max s.scanIdx sz }
     let h ← addLocal `hA fE
-    modify fun s => { s with scopes := s.scopes.push (h, f, n),
+    modify fun s => { s with scopes := s.scopes.push (h, f, n), scopeHs := s.scopeHs.insert h.fvarId!,
                              results := s.results.insert id { h, gvars := #[], concl := f } }
   | .stepPop id _ _ premises _ =>
     -- (reached out of order, from a step that a later one needs: open the scope now)
@@ -2280,31 +2803,37 @@ partial def process (pf : CpcProof) (inputs : Std.HashMap Expr (Array Input)) (c
     let lctx := (← getThe ReadState).lctx
     let some hDecl := lctx.find? hA.fvarId! | throwError "smt proof: scope assumption lost"
     let (inside, body, lam) ← timed "scope" do
-      let decls := lctx.decls.toArray.filterMap (fun x => x) |>.filter (·.index > hDecl.index)
       -- the declarations that depend on the assumption go into the lambda, the others stay
-      let mut dep : FVarIdSet := ({} : FVarIdSet).insert hA.fvarId!
-      let mut inside := #[]
-      for d in decls do
-        let skip := (← getThe ReadState).readPtrs
-        let uses := (stepFVars skip d.type).any dep.contains ||
-          ((d.value? true).any fun v => (stepFVars skip v).any dep.contains)
-        -- (an `Exists.elim` pair `k`, `hk` of a proof `ex` of the `∃` that uses the assumption)
-        let exUses (ex : Expr) : Bool := (collectFVars {} ex).fvarIds.any dep.contains
-        let elimUses := (← get).elims.toList.any fun (hk, ex, k) =>
-          (k.fvarId! == d.fvarId || hk == d.fvarId) && exUses ex
-        if uses || elimUses || (← get).elims.toList.any (fun (hk, _, k) => k.fvarId! == d.fvarId && dep.contains hk) then
-          dep := dep.insert d.fvarId
-          inside := inside.push d
+      -- (`scopeDeps`: each local's dependencies on the open scopes computed once; the scan of
+      -- every local after the assumption per scope was quadratic in nested scopes: 5.8 s of a
+      -- 9.1-s replay of 1 814 steps, scaling's `scale_unroll_64`)
+      scopeDeps
+      let lctx := (← getThe ReadState).lctx
+      let mem := (← get).members.getD hA.fvarId! #[]
+      let inside := mem.filterMap lctx.find?
+      modify fun s => { s with scopeScanned := s.scopeScanned + mem.size,
+                               members := s.members.erase hA.fvarId! }
       let body ← timed "scope-close" (close inside pr cE)
       let lam ← timed "scope-lam" (inCtx (mkLambdaFVars #[hA] body))
       pure (inside, body, lam)
     let _ := body
-    modifyThe ReadState fun s => { s with lctx := (inside.push hDecl).foldl (fun l d => l.erase d.fvarId) s.lctx }
+    eraseLocals ((inside.push hDecl).map (·.fvarId))
     let fE ← rd f
     -- (CPC's `scope`: `(=> F C)`, also for `C = false`; `process_scope` makes it a clause)
     let concl ← internNode (.app "=>" #[f, cN])
     let ty := mkForall `h .default fE cE
-    let _ ← timed "scope-record" (recordStep id concl ty lam)
+    -- (its locals: those of the steps closed inside it, of its body and type, but not the
+    -- steps themselves and the assumption; `scopeDeps`)
+    let skip := (← getThe ReadState).readPtrs
+    let mut ds : Std.HashSet FVarId := stepFVars skip pr
+    ds := (stepFVars skip ty).fold (·.insert ·) ds
+    for d in inside do
+      for f in (← get).fdeps.getD d.fvarId #[] do ds := ds.insert f
+    for d in inside do ds := ds.erase d.fvarId
+    ds := ds.erase hA.fvarId!
+    let r ← timed "scope-record" (recordStep id concl ty lam)
+    if let .fvar hid := r.h then
+      modify fun s => { s with presetDeps := s.presetDeps.insert hid ds.toArray }
   | .step id concl? rule premises args =>
     for p in premises do ensure pf inputs p
     let some c := concl? | throwError "smt proof: step {id} ({rule}) without conclusion"
@@ -2353,7 +2882,8 @@ partial def process (pf : CpcProof) (inputs : Std.HashMap Expr (Array Input)) (c
         modify fun s => { s with stats := s.stats.alter rule fun | some (n, f) => some (n, f + 1) | none => some (0, 1) }
         let ps ← prems.mapM fun (n, _) => rd n
         trace[smgmt.proof] "fallback {id} {rule}: {← ppE (ps.foldr (fun p acc => mkForall `h .default p acc) cE)}"
-        match ← timed "fallback" (fallback cE ps (prems.map (·.2))) with
+        -- (the time per rule too, `fallback:<rule>`, for benchmarks)
+        match ← timed "fallback" (timed s!"fallback:{rule}" (fallback cE ps (prems.map (·.2)))) with
         | some pr => pure pr
         | none => throwError "smt proof: step {id} ({rule}) failed: {← ppE cE}"
     modify fun s => { s with stats := s.stats.alter rule fun | some (n, f) => some (n + 1, f) | none => some (1, 0) }
@@ -2390,7 +2920,9 @@ partial def skolemize (id : String) (c : Nat) (prems : Array (Nat × Expr)) : PM
     let .app (.app (.const ``Exists _) α) pr := exTy | throwError "smt proof: skolemize {exTy}"
     let k ← addLocal (Name.mkSimple s!"sk{j}") α
     let hk ← addLocal (Name.mkSimple s!"hsk{j}") (pr.beta #[k]).headBeta
-    modify fun s => { s with elims := s.elims.insert hk.fvarId! (ex, k) }
+    let exFs := (collectFVars {} ex).fvarIds
+    modify fun s => { s with elims := s.elims.insert hk.fvarId! (ex, k),
+                             elimOf := (s.elimOf.insert k.fvarId! (hk.fvarId!, exFs)).insert hk.fvarId! (hk.fvarId!, exFs) }
     let jn ← internNode (.atom (toString j))
     let skN ← internNode (.app "@quantifiers_skolemize" #[q, jn])
     modifyThe ReadState fun s => { s with skolems := s.skolems.insert skN k }
@@ -2415,32 +2947,7 @@ def replayAll (pf : CpcProof) (inputs : Std.HashMap Expr (Array Input)) : PM Exp
   let some last := pf.cmds.back? | throwError "smt proof: empty proof"
   -- only the commands the last step depends on (cvc5 prints every input assertion), and the
   -- `assume-push` of every `step-pop` among them
-  let mut stack : Array String := #[]
-  let mut pushOf : Std.HashMap String String := {}
-  let mut popOf : Std.HashMap String String := {}
-  for cmd in pf.cmds do
-    match cmd with
-    | .assumePush id _ => stack := stack.push id
-    | .stepPop id .. =>
-      if let some p := stack.back? then
-        pushOf := pushOf.insert id p
-        popOf := popOf.insert p id
-      stack := stack.pop
-    | _ => pure ()
-  -- (a scope is replayed whole: its `assume-push` with its `step-pop`)
-  let mut reach : Std.HashSet String := {}
-  let mut todo := #[last.id]
-  while h : todo.size > 0 do
-    let id := todo.back
-    todo := todo.pop
-    if reach.contains id then continue
-    reach := reach.insert id
-    if let some q := pushOf[id]? then todo := todo.push q
-    if let some q := popOf[id]? then todo := todo.push q
-    let some i := pf.byId[id]? | continue
-    match pf.cmds[i]! with
-    | .step _ _ _ ps _ | .stepPop _ _ _ ps _ => todo := todo ++ ps
-    | _ => pure ()
+  let (reach, pushOf) := reachableCmds pf.cmds
   modify fun s => { s with pushOf }
   let maxSteps := (← get).maxSteps
   if maxSteps > 0 && reach.size > maxSteps then
@@ -2458,7 +2965,7 @@ def replayAll (pf : CpcProof) (inputs : Std.HashMap Expr (Array Input)) : PM Exp
   let mut args := #[]
   for x in r.gvars do
     let ty ← inCtx (inferType x)
-    let some w ← withLCtx lctx0 insts (arbitraryTerm ty) |
+    let some w ← withLCtx lctx0 insts (elementOf (← read).target ty) |
       throwError "smt proof: the final step needs an element of {← ppE ty}"
     args := args.push w
   return mkAppN r.h args
@@ -2483,6 +2990,8 @@ structure ReplayStats where
   byRule : Array (String × Nat × Nat) := #[]
   /-- ms by phase -/
   times : Array (String × Nat) := #[]
+  /-- locals looked at by the dependency scans of `step-pop` (`RepState.scopeScanned`) -/
+  scopeScanned : Nat := 0
 
 /--
 Reconstruct a proof of the goal `g` (its target, in its context) from cvc5's output `out` (a
@@ -2517,7 +3026,7 @@ def reconstructFromProof (g : MVarId) (st : TransState) (asserts : Array SExpr)
     try IO.FS.writeFile f out catch _ => pure ()
   if dbg then Smgmt.Proof.dbgLog s!"[{← IO.monoMsNow}] parsed {pf.cmds.size} cmds {pf.dag.nodes.size} nodes"
   let lctx0 ← getLCtx
-  let ctx : ReadCtx := { st, sortTypes := sortTypesOf st, localInsts := ← getLocalInstances, lctx0 }
+  let ctx : ReadCtx := { st, sortTypes := sortTypesOf st, localInsts := ← getLocalInstances, lctx0, target }
   let rs : ReadState := { dag := pf.dag, lctx := lctx0 }
   let run : PM (Expr × Option Expr × Nat) := do
     -- the negated target
@@ -2590,7 +3099,8 @@ def reconstructFromProof (g : MVarId) (st : TransState) (asserts : Array SExpr)
       steps := rep.stats.fold (fun n _ (a, _) => n + a) 0
       fallbacks := rep.stats.fold (fun n _ (_, b) => n + b) 0
       byRule := rep.stats.toArray.map fun (r, a, b) => (r, a, b)
-      times := rep.times.toArray.map fun (k, t) => (k, t / 1000000) }
+      times := rep.times.toArray.map fun (k, t) => (k, t / 1000000)
+      scopeScanned := rep.scopeScanned }
     -- (debugging: the kernel's own time on the proof, without `mkAuxTheorem`'s closure)
     if (← IO.getEnv "SMT_PROOF_KTEST").isSome then
       let k0 ← IO.monoNanosNow

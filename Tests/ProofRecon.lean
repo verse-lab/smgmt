@@ -141,3 +141,14 @@ trace: [smgmt] solver: unsat, core: [H0_h1, H1_h2, H2_h3, goal], 0 instances in 
 #guard_msgs in
 set_option trace.smgmt true in
 example (p q r : Prop) (h1 : p ∨ q) (h2 : ¬p ∨ r) (h3 : ¬q ∨ r) : r := by smt
+
+/-! ## Replay statistics: the time of the fallback tactics per rule (`fallback:<rule>`, besides
+`fallback` in all; for benchmarks). cvc5 proves the divisibility step
+with a `trust` step (no reconstruction of its own: the fallback tactic). -/
+set_option smt.proofFallback true in
+/--
+(fallback:trust, 
+-/
+#guard_msgs (substring := true) in
+set_option trace.smgmt true in
+example (a b : Int) (_ : 2*a + 3*b = 0) (_ : 2 ∣ 3*b + 1) : False := by smt

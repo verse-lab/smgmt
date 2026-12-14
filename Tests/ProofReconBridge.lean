@@ -59,3 +59,145 @@ example (c : Prop) [Decidable c] (P Q : Int → Prop) (H : ∀ x, if c then P x 
     (hp : ¬P 3) : False := by smt
 example (c : Bool) (P Q : Int → Bool) (H : ∀ x, (if c = true then P x else Q x) = true)
     (hc : c = true) (hp : P 3 = false) : False := by smt
+
+/-! `Bool` `decide` with an instance other than the synthesised one: `decide_lift` got the
+synthesised instance (`mkAppM`), so the bridge's type did not match the term, and the kernel
+rejected the proof ("application type mismatch `Eq.trans (bool_eq_prop …) (congr … bor_lift …)`").
+Veil's Synchronous_FloodSet `advanceRound_same_seen_if_synced` (WP and TR, proof route): its goal
+has `@decide (∃ … ∨ ∃ …) (Classical.propDecidable _)`, and Veil calls `open Classical in smgmt`,
+under which the synthesised instance is `instDecidableOr …`. Without
+`open Classical`, a decidable proposition: `instDecidableEqInt` instead of the term's instance. -/
+namespace ProofReconBridgeDecide
+example (x y : Int) (h : x = y) : @decide (x = y) (Classical.propDecidable _) = true := by smt
+example (p q : Int → Bool) (b c : Bool) (a : Int) (h : b = c) (hp : p a = q a) :
+    (b && @decide ((∃ m, p m = true) ∨ p a = true) (Classical.propDecidable _)) =
+    (c && @decide ((∃ m, p m = true) ∨ q a = true) (Classical.propDecidable _)) := by
+  open Classical in smt
+
+-- the goal of FloodSet's `advanceRound_same_seen_if_synced_1_WP` as Veil gives it to smgmt (its
+-- state fields are locals there, `st.seen`; Veil's `CanonicalField [] Nat` is `Nat`)
+@[reducible] def IteratedArrow (codomain : Type) : List Type → Type
+  | [] => codomain
+  | t :: ts => t → IteratedArrow codomain ts
+abbrev CanonicalField (FieldDomain : List Type) (FieldCodomain : Type) : Type :=
+  IteratedArrow FieldCodomain FieldDomain
+set_option smt.solverArgs "--finite-model-find --nl-ext-tplanes --enum-inst-interleave --cegqi-midpoint --simplification=none" in
+example : ∀ (node : Type) [DecidableEq node] (value : Type)
+  [DecidableEq value]
+  (th_t st_round st_crashCount : Nat) (st_initialValue : node → value)
+  (st_seen : node → value → Bool) (st_alive : node → Bool) (st_decision : node → value → Bool)
+  (st_crashedInThisRound : node → Bool),
+  True →
+    ∀ (x : node → node → Bool) [Nonempty node] [Nonempty value]
+      (_ : node) (_ : value) (val_ord_le : value → value → Prop),
+      (∀ (x : value), val_ord_le x x) →
+        (∀ (x y z : value), val_ord_le x y → val_ord_le y z → val_ord_le x z) →
+          (∀ (x y : value), val_ord_le x y → val_ord_le y x → @Eq value x y) →
+            (∀ (x y : value), Or (val_ord_le x y) (val_ord_le y x)) →
+              And
+                  (∀ (n1 n2 : node) (v1 v2 : value),
+                    And (@Eq Bool (st_decision n1 v1) Bool.true)
+                        (@Eq Bool (st_decision n2 v2) Bool.true) →
+                      @Eq value v1 v2)
+                  (And
+                    (∀ (n : node) (v : value),
+                      @Eq Bool (st_decision n v) Bool.true →
+                        @Exists node fun (m : node) => @Eq value (st_initialValue m) v)
+                    (And
+                      (∀ (n : node) (v : value),
+                        @Eq Bool (st_decision n v) Bool.true → @Eq Bool (st_seen n v) Bool.true)
+                      (And
+                        (∀ (n : node),
+                          @Eq Bool (st_crashedInThisRound n) Bool.true →
+                            Not (@Eq Bool (st_alive n) Bool.true))
+                        (And
+                          (∀ (n : node) (v : value),
+                            @Eq Bool (st_seen n v) Bool.true →
+                              @Exists node fun (m : node) => @Eq value (st_initialValue m) v)
+                          (And
+                            (∀ (n : node) (v : value),
+                              @Eq Bool (st_decision n v) Bool.true →
+                                @Eq Bool (st_alive n) Bool.true)
+                            (And (@LE.le Nat instLENat st_crashCount th_t)
+                              (And
+                                (∀ (n : node) (v : value),
+                                  @Eq Bool (st_decision n v) Bool.true →
+                                    @Eq Nat st_round
+                                      (@HAdd.hAdd Nat Nat Nat (@instHAdd Nat instAddNat) th_t
+                                        (@OfNat.ofNat Nat (nat_lit 1) (instOfNatNat (nat_lit 1)))))
+                                (And
+                                  (∀ (n : node) (v : value),
+                                    @Eq Bool (st_decision n v) Bool.true →
+                                      ∀ (w : value),
+                                        @Eq Bool (st_seen n w) Bool.true → val_ord_le v w)
+                                  (And
+                                    (@LT.lt Nat instLTNat st_crashCount st_round →
+                                      ∀ (n1 n2 : node) (v : value),
+                                        And (@Eq Bool (st_alive n1) Bool.true)
+                                            (@Eq Bool (st_alive n2) Bool.true) →
+                                          @Eq Bool (st_seen n1 v) (st_seen n2 v))
+                                    (And
+                                      (∀ (n m : node) (v : value),
+                                        And (@LT.lt Nat instLTNat st_crashCount st_round)
+                                            (And (@Eq Bool (st_crashedInThisRound n) Bool.true)
+                                              (@Eq Bool (st_alive m) Bool.true)) →
+                                          @Eq Bool (st_seen n v) (st_seen m v))
+                                      (∀ (n m : node) (v : value),
+                                        And (@Eq Nat st_crashCount st_round)
+                                            (And (@Eq Bool (st_crashedInThisRound n) Bool.true)
+                                              (@Eq Bool (st_alive m) Bool.true)) →
+                                          @Eq Bool (st_seen n v) (st_seen m v)))))))))))) →
+                @LT.lt Nat instLTNat st_round
+                    (@HAdd.hAdd Nat Nat Nat (@instHAdd Nat instAddNat) th_t
+                      (@OfNat.ofNat Nat (nat_lit 1) (instOfNatNat (nat_lit 1)))) →
+                  @LT.lt Nat instLTNat st_crashCount
+                      (@HAdd.hAdd Nat (CanonicalField (@List.nil Type) Nat) Nat
+                        (@instHAdd Nat instAddNat) st_round
+                        (@OfNat.ofNat (CanonicalField (@List.nil Type) Nat) (nat_lit 1)
+                          (instOfNatNat (nat_lit 1)))) →
+                    ∀ (n1 n2 : node) (v : value),
+                      And (@Eq Bool (st_alive n1) Bool.true) (@Eq Bool (st_alive n2) Bool.true) →
+                        @Eq Bool
+                          ((st_seen n1 v).or
+                            ((st_alive n1).and
+                              (@Decidable.decide
+                                (Or
+                                  (@Exists node fun (m : node) =>
+                                    And (@Eq Bool (st_alive m) Bool.true)
+                                      (@Eq Bool (st_seen m v) Bool.true))
+                                  (@Exists node fun (d : node) =>
+                                    And (@Eq Bool (st_crashedInThisRound d) Bool.true)
+                                      (And (@Eq Bool (x d n1) Bool.true)
+                                        (@Eq Bool (st_seen d v) Bool.true))))
+                                (Classical.propDecidable
+                                  (Or
+                                    (@Exists node fun (m : node) =>
+                                      And (@Eq Bool (st_alive m) Bool.true)
+                                        (@Eq Bool (st_seen m v) Bool.true))
+                                    (@Exists node fun (d : node) =>
+                                      And (@Eq Bool (st_crashedInThisRound d) Bool.true)
+                                        (And (@Eq Bool (x d n1) Bool.true)
+                                          (@Eq Bool (st_seen d v) Bool.true))))))))
+                          ((st_seen n2 v).or
+                            ((st_alive n2).and
+                              (@Decidable.decide
+                                (Or
+                                  (@Exists node fun (m : node) =>
+                                    And (@Eq Bool (st_alive m) Bool.true)
+                                      (@Eq Bool (st_seen m v) Bool.true))
+                                  (@Exists node fun (d : node) =>
+                                    And (@Eq Bool (st_crashedInThisRound d) Bool.true)
+                                      (And (@Eq Bool (x d n2) Bool.true)
+                                        (@Eq Bool (st_seen d v) Bool.true))))
+                                (Classical.propDecidable
+                                  (Or
+                                    (@Exists node fun (m : node) =>
+                                      And (@Eq Bool (st_alive m) Bool.true)
+                                        (@Eq Bool (st_seen m v) Bool.true))
+                                    (@Exists node fun (d : node) =>
+                                      And (@Eq Bool (st_crashedInThisRound d) Bool.true)
+                                        (And (@Eq Bool (x d n2) Bool.true)
+                                          (@Eq Bool (st_seen d v) Bool.true))))))))
+ := by
+  intros; open Classical in smt
+end ProofReconBridgeDecide

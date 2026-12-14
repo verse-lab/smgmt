@@ -10,7 +10,7 @@ about propositions and `=` of propositions.
 -/
 namespace Smgmt.Proof
 
-universe u v
+universe u v w
 
 theorem not_or_self (a : Prop) : ¬a ∨ a := (Classical.em a).symm
 theorem or_not_self (a : Prop) : a ∨ ¬a := Classical.em a
@@ -100,6 +100,23 @@ theorem forall_congr_eq {α : Sort u} {p q : α → Prop} (h : ∀ x, p x = q x)
 theorem exists_congr_eq {α : Sort u} {p q : α → Prop} (h : ∀ x, p x = q x) :
     (∃ x, p x) = (∃ x, q x) :=
   propext ⟨fun ⟨x, hx⟩ => ⟨x, h x ▸ hx⟩, fun ⟨x, hx⟩ => ⟨x, (h x).symm ▸ hx⟩⟩
+/-- A `dite` whose branches use the condition only in proof arguments, translated as an `ite`
+(`(a :: l)[i] = if h : i = 0 then a else l[i - 1]'…`, `List.getElem_cons`). -/
+theorem dite_ite_lift {α : Sort u} {c c' : Prop} [hc : Decidable c] [hc' : Decidable c'] {t : c → α}
+    {e : ¬c → α} {T E : α} (h₁ : c = c') (h₂ : ∀ h : c, t h = T) (h₃ : ∀ h : ¬c, e h = E) :
+    dite c t e = ite c' T E := by
+  subst h₁
+  by_cases h : c
+  · simp only [h, ↓reduceDIte, ↓reduceIte, h₂ h]
+  · simp only [h, ↓reduceDIte, ↓reduceIte, h₃ h]
+/-- `∃ h : P, Q h` (a proof binder: `∃ h : i < l.length, l[i] = a`) translated as `A ∧ B`. -/
+theorem exists_prop_and_eq {P A B : Prop} {Q : P → Prop} (h₁ : P = A) (h₂ : ∀ hp : P, Q hp = B) :
+    (∃ hp, Q hp) = (A ∧ B) :=
+  propext ⟨fun ⟨hp, hq⟩ => ⟨h₁ ▸ hp, h₂ hp ▸ hq⟩, fun ⟨ha, hb⟩ => ⟨h₁ ▸ ha, (h₂ (h₁ ▸ ha)).symm ▸ hb⟩⟩
+/-- `∀ h : P, Q h` over a proof (`∀ h : i ≠ 10, p i h`), translated as `A → B`. -/
+theorem forall_prop_imp_eq {P A B : Prop} {Q : P → Prop} (h₁ : P = A) (h₂ : ∀ hp : P, Q hp = B) :
+    (∀ hp, Q hp) = (A → B) :=
+  propext ⟨fun h ha => h₂ (h₁ ▸ ha) ▸ h (h₁ ▸ ha), fun h hp => (h₂ hp).symm ▸ h (h₁ ▸ hp)⟩
 theorem lambda_congr_eq {α : Sort u} {β : α → Sort v} {f g : (x : α) → β x} (h : ∀ x, f x = g x) :
     (fun x => f x) = (fun x => g x) := funext h
 
@@ -380,5 +397,23 @@ theorem exists_bool_prop {P : Bool → Prop} {Q : Prop → Prop}
 theorem ite_lift {α : Sort u} {c C : Prop} [h : Decidable c] [h' : Decidable C] {a A b B : α}
     (hc : c = C) (ha : a = A) (hb : b = B) : @ite α c h a b = @ite α C h' A B := ite_congr' hc ha hb
 theorem iff_eq_eq' (a b : Prop) : (a ↔ b) = (a = b) := propext ⟨propext, fun h => h ▸ Iff.rfl⟩
+
+/-! Theories (sets, arrays): extensionality through the membership / read function `f`. -/
+
+/-- Equality of sets / arrays as equality of their memberships / reads, given extensionality. -/
+theorem ext_eq_of {T : Sort u} {α : Sort v} {β : Sort w} (f : T → α → β)
+    (ext : ∀ A B : T, (∀ x, f A x = f B x) → A = B) (A B : T) :
+    (A = B) = (∀ x, f A x = f B x) :=
+  propext ⟨fun h _ => h ▸ rfl, ext A B⟩
+
+/-- cvc5's `sets_ext` / `arrays_ext`: two different sets (arrays) differ at the skolem
+`ε x, ¬ f x = g x` (`@sets_deq_diff`, `@array_deq_diff`). -/
+theorem deq_diff_ne {α : Sort u} {β : Sort v} [Nonempty α] {P : Prop} (f g : α → β)
+    (ext : (∀ x, f x = g x) → P) (h : ¬P) :
+    ¬ f (Classical.epsilon fun x => ¬ f x = g x) = g (Classical.epsilon fun x => ¬ f x = g x) := by
+  intro he
+  apply h; apply ext; intro x
+  apply Classical.byContradiction; intro hx
+  exact (Classical.epsilon_spec (p := fun x => ¬ f x = g x) ⟨x, hx⟩) he
 
 end Smgmt.Proof

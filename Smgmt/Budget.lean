@@ -63,6 +63,9 @@ structure Budget where
   /-- set (from `capped` on) when the cap or the replay window, not the whole budget, cut a phase
   short or skipped it: a speculative attempt that failed this way may succeed with more time -/
   cutRef : Option (IO.Ref Bool) := none
+  /-- the cap of `capped` is firm: `unspeculative` keeps it (`auto`'s capped first attempt of the
+  instance route, `smt.autoWholeFirst`) -/
+  firmCap : Bool := false
   /-- set when the solver proved the goal (`unsat`) in this call (`smt.reconstruction auto`: the
   instances are tried only after an `unsat` whose proof could not be replayed) -/
   provedRef : IO.Ref Bool
@@ -76,6 +79,13 @@ structure Budget where
   certificate above `smt.proofMaxSteps`): the later phases of this call skip the certificate
   (`auto`: the instance route next, without solving the larger problems first) -/
   proofDeadRef : IO.Ref (Option String)
+  /-- the counterexample messages of this call's final `sat` answers, by problem (script):
+  `auto`'s instance route comes back to the proof route's problem -/
+  cexCache : IO.Ref (Std.HashMap String MessageData)
+  /-- the last final `unknown` answer of this call: its failure message (as a string) and the
+  search for a candidate counterexample, run only if the call fails with that message
+  (`smt.counterexampleUnknownTimeout`) -/
+  unknownRef : IO.Ref (Option (String × MetaM (Option MessageData)))
 
 namespace Budget
 
@@ -85,7 +95,8 @@ def new (budgetS timeoutS : Nat) : IO Budget := do
   return { start := ← IO.monoMsNow, totalMs := s * 1000, exhaustedRef := ← IO.mkRef false,
            answers := ← IO.mkRef {}, unknowns := ← IO.mkRef {}, originalWins := ← IO.mkRef false, provedRef := ← IO.mkRef false,
            deferredRef := ← IO.mkRef false, wholeFirstRef := ← IO.mkRef false,
-           proofDeadRef := ← IO.mkRef none }
+           proofDeadRef := ← IO.mkRef none, cexCache := ← IO.mkRef {},
+           unknownRef := ← IO.mkRef none }
 
 def deadline (b : Budget) : Nat := b.start + b.totalMs
 
@@ -167,12 +178,12 @@ def share (b : Budget) (num den : Nat) : IO Budget := do
   return { b with replayEnd := some (now + (b.deadline - now) * num / den) }
 
 /-- `b`, ending (for everything) at most `ms` from now; running out of it does not count as
-exhausting `b`. -/
-def capped (b : Budget) (ms : Nat) : IO Budget := do
+exhausting `b`. `firm`: `unspeculative` keeps the cap. -/
+def capped (b : Budget) (ms : Nat) (firm := false) : IO Budget := do
   let now ← IO.monoMsNow
   return { b with totalMs := min b.totalMs (now + ms - b.start), exhaustedRef := ← IO.mkRef false,
                   uncappedTotal := b.uncappedTotal <|> some (b.totalMs, b.exhaustedRef),
-                  cutRef := b.cutRef <|> some (← IO.mkRef false) }
+                  cutRef := b.cutRef <|> some (← IO.mkRef false), firmCap := b.firmCap || firm }
 
 /-- Did the cap (`capped`) or the replay window (`withReplayWindow`) cut a phase short? -/
 def wasCut (b : Budget) : IO Bool :=
@@ -183,6 +194,8 @@ def wasCut (b : Budget) : IO Bool :=
 /-- `b` without the cap (`capped`) and the replay window (`withReplayWindow`) of a speculative
 attempt: for a step of it that is not speculative any more. -/
 def unspeculative (b : Budget) : Budget :=
+  -- (a firm cap stays, `capped`)
+  if b.firmCap then { b with replayWindow := none } else
   let b := { b with replayWindow := none, cutRef := none }
   match b.uncappedTotal with
   | some (t, r) => { b with totalMs := t, exhaustedRef := r, uncappedTotal := none }

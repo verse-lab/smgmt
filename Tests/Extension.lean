@@ -62,6 +62,65 @@ smt_theory memArrays
 example (m : Mem) (a b x y : Int) (h : a ≠ b) : ((m.wr a x).wr b y).rd a = x := by smt
 -- array extensionality: a theory step of the solver, replayed by the theory's tactic
 example (m : Mem) (a v w : Int) : (m.wr a v).wr a w = m.wr a w := by smt
+-- regression: an argument of another sort than the parameter's (`fun x => x : Int → Int`, a
+-- function sort, for `m : Mem`, an SMT array) is not the template's (it gave `select` on a
+-- non-array, a solver error), the application is uninterpreted
+example (a : Int) (h : Mem.rd (fun x => x) a = 1) : Mem.rd (fun x => x) a > 0 := by smt
+example (m m' : Mem) (h : m = Mem.wr (fun x => x) 0 3) (h' : m' = Mem.wr (fun x => x) 0 3) :
+    m = m' := by smt
+-- under-application: `Mem.rd m` as a function value (a lifted lambda whose β-axiom has the
+-- template's `select`)
+example (m : Mem) (F : (Int → Int) → Int) (h : F (Mem.rd m) = 3) : F (Mem.rd m) > 2 := by smt
+example (m : Mem) (h : ∀ j, m.rd j = 0) : List.map (Mem.rd m) [1, 2] = [0, 0] := by smt
+
+/-- regression: an `smt_op` template that does not fit the application is not used, the
+application is uninterpreted. `"select"` on a function with three value parameters gave
+`(select m 1 2)`, and on one whose application is a function (`Mem3.rd m 1 : Int → Int`,
+over-applied as `Mem3.rd m 1 2`) gave `(select m 1)` under the applicator of `Int → Int`: both
+solver errors ("SELECT … has 3 children", "argument type is not the type of the function's
+argument type"). -/
+def Mem2 := Int → Int
+def Mem2.rd (m : Mem2) (a b : Int) : Int := m (a + b)
+attribute [smt_sort "(Array Int Int)"] Mem2
+attribute [smt_op "select"] Mem2.rd
+
+example (m : Mem2) (h : Mem2.rd m 1 2 = 5) : Mem2.rd m 1 2 > 0 := by smt
+example (m m' : Mem2) (h : m = m') : Mem2.rd m 1 2 = Mem2.rd m' 1 2 := by smt
+-- a `def` of `Mem2` has its sort; `Mem2.rd m'` (`m' : Mem2'`) is the symbol of `Mem2.rd m` (the
+-- key lambda had the argument's type `Mem2'`: two symbols, a model that is not a counterexample)
+def Mem2' := Mem2
+example (m : Mem2) (m' : Mem2') (h : m = m') : Mem2.rd m 1 2 = Mem2.rd m' 1 2 := by smt
+
+abbrev IntFn := Int → Int
+def Mem3 := Int → Int
+def Mem3.rd (m : Mem3) (a : Int) : IntFn := fun b => m (a + b)
+attribute [smt_sort "(Array Int Int)"] Mem3
+attribute [smt_op "select"] Mem3.rd
+
+example (m : Mem3) (h : Mem3.rd m 1 2 = 5) : Mem3.rd m 1 2 > 0 := by smt
+example (m : Mem3) (F : IntFn → Prop) (h : F (Mem3.rd m 1)) : F (Mem3.rd m 1) := by smt
+
+-- the same with a `def` (not `abbrev`) of the function type: it is a function sort too
+-- (it failed with "applied term does not have a function sort")
+def IntFnD := Int → Int
+def Mem4 := Int → Int
+def Mem4.rd (m : Mem4) (a : Int) : IntFnD := fun b => m (a + b)
+attribute [smt_sort "(Array Int Int)"] Mem4
+attribute [smt_op "select"] Mem4.rd
+
+example (m : Mem4) (h : Mem4.rd m 1 2 = 5) : Mem4.rd m 1 2 > 0 := by smt
+example (m : Mem4) (F : IntFnD → Prop) (h : F (Mem4.rd m 1)) : F (Mem4.rd m 1) := by smt
+example (m : Mem4) (f : IntFnD) (h : Mem4.rd m 1 = f) (h2 : f 2 = 5) : Mem4.rd m 1 2 = 5 := by smt
+-- unprovable: a clean answer (the solver's model, checked in Lean), not a solver error
+/--
+error: smt: the solver's model is not a counterexample in Lean: hypothesis `h` fails at
+  m := fun x => 0
+the solver assumed
+  m.rd 1 2 = 5
+hint: the solver did not know a fact that holds in Lean (a lemma, a definition to unfold, or a detail of the encoding): give it more facts, e.g. `smt [lemma]`
+-/
+#guard_msgs (whitespace := lax) in
+example (m : Mem3) (h : Mem3.rd m 1 2 = 5) : Mem3.rd m 1 2 > 7 := by smt
 
 /-- Sets as predicates, mapped to cvc5's set theory by attributes (`$0`: the element sort,
 `$sort`: the sort of the term). -/

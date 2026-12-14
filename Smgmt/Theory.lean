@@ -1,6 +1,7 @@
 module
 public meta import Lean
 public meta import Smgmt.SExpr
+public meta import Smgmt.SortCheck
 
 public meta section
 /-!
@@ -49,6 +50,24 @@ inductive TheoryItem where
   | replay (lem : Name)
   /-- a tactic (source text) tried in the replay before `grind`, when the theory is active -/
   | tactic (tac : String)
+  /-- `@[smt_reading "op"]`: the definition `c` is the reading of the SMT operator `op` in proof
+  certificates (its value parameters are the operator's arguments, in order) -/
+  | reading (c : Name) (op : String)
+  /-- `@[smt_bridge]`: an equation `∀ xs, lhs = rhs` (or `↔`) between a Lean term and the reading
+  of its translation, for the proof reconstruction's bridges (an encoding that is not
+  definitional, e.g. `(m.contains k = true) = ¬ m[k]? = none`) -/
+  | bridge (lem : Name)
+  deriving Inhabited, BEq, Repr
+
+/-- A reading of an SMT operator in a proof certificate (`Smgmt/Proof/Read.lean`): the Lean
+constant `const` applied to the operator's arguments as its value parameters, the `k`-th argument
+as the value parameter `perm[k]` (`perm` empty: in order). From the `op` templates (a bare symbol
+`"select"`, or `"(op $i₁ … $iₙ)"`, `"(as op $sort)"` for a constant) and `@[smt_reading]`. -/
+structure OpReading where
+  const : Name
+  perm : Array Nat := #[]
+  /-- a definition of `@[smt_reading]` (unfolded by the reconstruction of theory steps) -/
+  isDef : Bool := false
   deriving Inhabited, BEq, Repr
 
 /-- A theory: what the translator interprets natively, and what the replay needs to redo it. -/
@@ -72,13 +91,45 @@ structure TheoryState where
   opTmpl : Std.HashMap Name String := {}
   /-- head constant ↦ inline equations -/
   inlineEqns : Std.HashMap Name (Array Name) := {}
+  /-- SMT operator ↦ its readings (`OpReading`); a constant `(as op S)` under the key `as op` -/
+  readings : Std.HashMap String (Array OpReading) := {}
+  /-- `@[smt_bridge]` lemmas -/
+  bridges : Array Name := #[]
   deriving Inhabited
+
+/-- The SMT operator and argument order of an `op` template, as a reading (`OpReading`): a bare
+symbol, `(op $i₁ … $iₙ)` with distinct `$i`s, or `(as op $sort)` (key `as op`). -/
+def readingOfTemplate (tmpl : String) : Option (String × Array Nat) := do
+  let tmpl := tmpl.trimAscii.toString
+  if !tmpl.startsWith "(" && !tmpl.contains '$' then return (tmpl, #[])
+  let .ok #[t] := SExpr.parseAll tmpl | none
+  match t with
+  | .list [.atom "as", .atom op, .atom "$sort"] => return ("as " ++ op, #[])
+  | .list (.atom op :: args) =>
+    if op.startsWith "$" then none
+    let is ← args.toArray.mapM fun
+      | .atom a => if a.startsWith "$" then (a.drop 1).toString.toNat? else none
+      | _ => none
+    -- (a permutation of `0 … n-1`)
+    unless (List.range is.size).all is.contains do none
+    return (op, is)
+  | _ => none
+
+def TheoryState.addReading (s : TheoryState) (op : String) (r : OpReading) : TheoryState :=
+  let rs := s.readings.getD op #[]
+  if rs.contains r then s else { s with readings := s.readings.insert op (rs.push r) }
 
 def TheoryState.add (s : TheoryState) (thy : Name) (it : TheoryItem) : TheoryState :=
   let t := s.theories.getD thy { name := thy }
   let (t, s) := match it with
     | .sort c tmpl => ({ t with sorts := t.sorts.push (c, tmpl) }, { s with sortTmpl := s.sortTmpl.insert c tmpl })
-    | .op c tmpl => ({ t with ops := t.ops.push (c, tmpl) }, { s with opTmpl := s.opTmpl.insert c tmpl })
+    | .op c tmpl =>
+      let s := match readingOfTemplate tmpl with
+        | some (op, perm) => s.addReading op { const := c, perm }
+        | none => s
+      ({ t with ops := t.ops.push (c, tmpl) }, { s with opTmpl := s.opTmpl.insert c tmpl })
+    | .reading c op => (t, s.addReading op { const := c, isDef := true })
+    | .bridge l => (t, if s.bridges.contains l then s else { s with bridges := s.bridges.push l })
     | .inline h e => ({ t with inlines := t.inlines.push (h, e) },
         { s with inlineEqns := s.inlineEqns.insert h ((s.inlineEqns.getD h #[]).push e) })
     | .axiom l => ({ t with axioms := t.axioms.push l }, s)
@@ -123,6 +174,22 @@ def instTemplate (tmpl : String) (args : Array SExpr) (sort : Option SExpr) :
       else pure (.atom a)
     | .list xs => return .list (← xs.mapM go)
   go t
+
+/-- The sort of an operator template applied to arguments of sorts `argSorts` (`none`: unknown),
+as far as `Smgmt.SortCheck` knows its symbols (`none`: unknown), or the error if it is ill-sorted:
+an `smt_op "select"` on a function with three value parameters gives `(select m a b)`, and one
+whose Lean application is of a function sort (`rd : Mem → Int → (Int → Int)`, over-applied as
+`rd m a b`) gives `(select m a)` of sort `Int` where a function value is needed. The template is
+instantiated with placeholder variables of these sorts. -/
+def templateSort (tmpl : String) (argSorts : Array (Option SExpr)) (sort : Option SExpr) :
+    Except String (Option SExpr) := do
+  let names := (List.range argSorts.size).toArray.map fun i => s!"smgmt_arg!{i}"
+  let t ← instTemplate tmpl (names.map .atom) sort
+  let vars := (names.zip argSorts).foldl (init := {}) fun m (n, s?) =>
+    match s? with | some s => m.insert n s | none => m
+  let (s, errs) := ((SortCheck.infer vars t).run #[]).run {}
+  unless errs.isEmpty do throw (", ".intercalate errs.toList)
+  return s
 
 /-- Check a template at declaration time (parses, uses only `$i` / `$sort`). -/
 def checkTemplate (tmpl : String) : CoreM Unit := do
@@ -178,6 +245,30 @@ initialize registerBuiltinAttribute {
     let tmpl := stx[1].isStrLit?.getD ""
     checkTemplate tmpl
     smtTheoryExt.add (decl, .sort decl tmpl) kind
+}
+
+syntax (name := smtReadingAttr) "smt_reading " str : attr
+
+initialize registerBuiltinAttribute {
+  name := `smtReadingAttr
+  descr := "the reading of an SMT operator in cvc5's proof certificates (`smt.reconstruction \
+    \"proof\"`): a definition whose value parameters are the operator's arguments, for operators \
+    that a programmatic handler (`@[smt_handler]`) produces (`smt_op` templates are readings \
+    already)"
+  add := fun decl stx kind => do
+    let op := stx[1].isStrLit?.getD ""
+    if op.isEmpty then throwError "smt_reading: expected an SMT operator"
+    smtTheoryExt.add (decl, .reading decl op) kind
+}
+
+initialize registerBuiltinAttribute {
+  name := `smt_bridge
+  descr := "an equation `∀ xs, lhs = rhs` (or `↔`) between a Lean term and the reading of its \
+    translation in cvc5's proof certificates, for an encoding of a handler that is not \
+    definitional (`smt.reconstruction \"proof\"`)"
+  add := fun decl stx kind => do
+    Attribute.Builtin.ensureNoArgs stx
+    smtTheoryExt.add (decl, .bridge decl) kind
 }
 
 initialize registerBuiltinAttribute {
