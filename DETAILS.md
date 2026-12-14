@@ -44,6 +44,9 @@ with the environment variable `SMT_PROFILE_LOG=<file>`, also appended to that fi
 line per call, e.g. from Veil's asynchronous dischargers, whose traces are not shown).
 `smt.portfolio` (default true: race z3 with cvc5, see step 4), `smt.portfolioDelay` (ms, default
 200), `smt.portfolioReplay` (default `auto`).
+`smt.counterexample` (default true), `smt.counterexampleTimeout` (ms, default 5000),
+`smt.counterexampleNative` (default false): the counterexample of a `sat` answer, see
+*Counterexamples*.
 `smt.solverMemory` (MB per solver process, default 4096, 0 = none; a race runs up to three, four with Veil's `--enum-inst-interleave`):
 the solvers are started through `setpriv --pdeathsig KILL` (they die with the Lean process, e.g.
 when a harness or the editor kills it) and `prlimit --as=<limit> --core=1` (address space limit,
@@ -110,6 +113,12 @@ differ from Lean's semantics in corner cases (see `Rat` as `Real` below). So `sm
 as an untrusted oracle and rebuilds every proof in Lean; nothing the solver says is believed, and a
 translation or solver bug can only make `smt` fail.
 
+The same holds for counterexamples (*Counterexamples* below): "kernel-checked counterexample"
+means that the kernel evaluated `decide` of the hypotheses and the negated goal, at the values, to
+`true`; "checked by native evaluation" (`smt.counterexampleNative`) trusts the compiler instead;
+everything else is the solver's model as it is, labelled "not checked" or "not a counterexample in
+Lean".
+
 `smt.trust` exists for debugging (is a failure the solver's or the reconstruction's?) and for
 measuring what reconstruction costs. It closes goals with the axiom `Smgmt.smtTrusted`, warns on
 every use, and with it **it is easy to prove `False`**. Proofs that use it are not proofs:
@@ -130,7 +139,8 @@ checks): the solver's skolems are defined by the proof's `skolemize` steps (`Cla
 or `Exists.elim` locals). Design, rules and limits: `docs/proof-reconstruction.md`; options
 `smt.proofFallback` (per-step fallback tactics, default true), `smt.proofStepTimeout` (ms per
 fallback tactic, default 2000; 500 in `auto`), `smt.proofMaxSteps` (fail fast on larger
-certificates, default 3000), `smt.proofAuxSteps` (every step an auxiliary theorem, default false);
+certificates, default 8000), `smt.autoProofMaxSteps` (`auto`: larger certificates only after the
+instance route, default 3000), `smt.proofAuxSteps` (every step an auxiliary theorem, default false);
 trace `trace.smgmt.proof`; `SMT_PROOF_DUMP=<file>` writes the certificate. Tests:
 `Tests/ProofRecon.lean`.
 
@@ -264,11 +274,27 @@ The solver is an **untrusted oracle**. Nothing it says is believed. The instance
      goals — one more reason it is for debugging only. `grind` replays the arithmetic.
    - *Types* are identified up to reducible unfolding (`normType`): with `abbrev State := List (Var
      × Val)`, `State`, `List (Var × Val)` and `Option State` / `Option (List (Var × Val))` are one
-     sort each (two sorts made `if c then (x, v) :: σ else σ'` an ill-sorted `ite`).
+     sort each (two sorts made `if c then (x, v) :: σ else σ'` an ill-sorted `ite`). A `def` is
+     not unfolded (`def MyInt := Int` is an abstract sort), except a non-dependent function type
+     behind one (`def IntFn := Int → Int`, without an `@[smt_sort]`): Lean unfolds it to
+     type-check `f x` for `f : IntFn`, so it is the function sort of `Int → Int` (`defFunType?`).
+     Where Lean uses a term at such an unfolded type (`x : MyInt` in `@Eq Int x 5`, `g x` for
+     `g : Int → Int`), the argument is converted to the parameter's sort (`castTo`) by an
+     uninterpreted function, with its inverse and the axioms that they are inverse bijections
+     (ground instances for a ground argument): both are the identity in Lean, so the axioms are
+     true and their instances are `x = x`. Before, the script was ill-sorted.
    - *Everything else is abstract:* a type (`List Int`) becomes a `declare-sort`; an application
      (`@List.append Int xs ys`) becomes an uninterpreted function. A function symbol's identity is
      a **key lambda** `fun xs ys => @List.append Int xs ys` over its value arguments, so SMT terms
-     map back to Lean terms by application.
+     map back to Lean terms by application. Its binders have the types of the constant's
+     signature, not of the arguments (`g a` and `g b` for `a : State`, `b : List (Var × Val)` are
+     one symbol), and its type and instance arguments are taken up to reducible unfolding
+     (`normKeyArg`: `@g State a` and `@g (List (Var × Val)) b` are one symbol; also the
+     occurrences of the monomorphisation, so a polymorphic lemma gets one instance for both).
+     A `def` type argument is not unfolded: `grind` would not identify the terms in the replay.
+     A value argument that the type of a later value argument or of the result depends on (the
+     `n` of `f (n : Nat) (i : Fin n)`) is part of the key (`valSortDeps`): the symbol's sorts
+     depend on it.
    - Ground subterms that can't be translated become opaque constants. Function-typed values get
      an abstract sort with a curried applicator (and the applicator maps back as application).
    - *Local functions* (`f : Int → Int → Int` in the context) are first-order: `f x y` becomes
@@ -314,7 +340,10 @@ The solver is an **untrusted oracle**. Nothing it says is believed. The instance
      skolems, and structure eta is definitional, so `grind` reduces its instances to `True`).
      With `smt.datatypes "smt"`, SMT-LIB datatypes are used instead (more power, exhaustiveness
      and acyclicity, but `grind` cannot replay those steps); enumerations get the encoding above
-     there too.
+     there too. A `Nat` field is an `Int` field of the SMT datatype, which therefore also has
+     `(c (- 1))`: its guard `sel t ≥ 0` (under `is-c t`) is asserted for the problem's terms `t`
+     of the sort (declared constants and function results, `natFieldGuards`), one level deep, not
+     for all `x` (that made every such problem `unsat`, `Tests/Translate.lean`).
    - *Constants of other libraries* (`Smgmt/Foreign.lean`), recognised by name without an
      import: lean-smt's `distinctN [x₁, …, xₙ]` (Veil's enum distinctness facts; root namespace,
      also `Smt.distinctN`) is an atom, and the solver gets the proved fact `distinctN [x₁, …, xₙ]
@@ -486,7 +515,8 @@ in up to eleven `grind` stages of 10 s (30–70 s on failing Veil VCs, > 30 s on
 call alone may use `smt.timeout`; the same again covers the cheap attempt, the ground check,
 the re-ask and the replay of a proof the solver found late. No problem of our suites that is
 solved needs more (with native code, see below; the slowest, `scale_unroll_256`, takes 17 s).
-Cheap signals end a call early: `sat` for the full problem fails at once (and the normalised
+Cheap signals end a call early: `sat` for the full problem fails at once (with its counterexample,
+see *Counterexamples*; the normalised
 problem, which is equisatisfiable, is not tried); a phase whose problem is not larger than the
 previous one is skipped unless the solver timed out on that; the normalised second attempt runs
 only after an `unsat` whose replay failed (the two problems are equisatisfiable: after `sat`,
@@ -503,6 +533,153 @@ with "heartbeats exhausted" under a low `maxHeartbeats`; `Tests/Budget.lean`).
 The library is compiled to native code (`precompileModules`; `lake build` and the editor load
 it). Interpreted, our own steps were slow on large problems: parsing a 5.5 MB cvc5 answer took
 7 s (now 0.1 s), translation and mapping back 10×–100× longer.
+
+### Counterexamples (`Smgmt/Counterexample.lean`)
+
+When an attempt (`evalSmtMain`) fails with a **final** `sat` — the full problem's, or the cheap
+problem's when it is the full one (no larger problem follows) — the tactic shows a counterexample
+(`smt.counterexample`, default on). A `sat` of the cheap problem that the full one follows is not
+final, and an `unsat` path is unchanged: nothing is computed before the attempt has failed.
+
+* **The model.** The configuration that answered (cvc5 with the winner's options, or z3) is run
+  again on the same script, with `(set-option :produce-models true)` and `(get-value (…))`,
+  `(get-model)` instead of `(get-unsat-core)` (and without `--produce-proofs`). It is asked for the
+  values of the goal's local variables (their 0-ary symbols), of the closed 0-ary symbols of
+  abstract sorts (constructors: they name the solver's elements), and of at most 8 uninterpreted
+  terms of the hypotheses and the goal (`double a`, `xs.length`: what the solver assumed); the
+  local functions' interpretations come from the model. Time limit: three times the answer's
+  time plus 0.5 s, at least 1 s, at most `smt.timeout`. This and the check below come after the
+  call's final answer and are not counted against `smt.budget`. The message is cached per call
+  (`Budget.cexCache`): `auto`'s instance route comes back to the proof route's problem.
+* **Mapping back** (`Cex.toVal`): numerals at `Int`, `Nat` (non-negative), `Rat` (`(/ 1 3)`) and
+  `BitVec w`; `true`/`false` at `Bool` and `Prop`; a local function's `define-fun` as `fun x y =>
+  …` with `if`, `=`, comparisons, connectives and arithmetic (z3's auxiliary functions `f!1`
+  inlined). Function values: SMT arrays (`smt_sort … "(Array Int Int)"`) — `store` chains over
+  `((as const (Array …)) v)` (cvc5, z3), z3's `(_ as-array k)` and `lambda` — become `fun x => if
+  x = 3 then 7 else 0` at a Lean type that unfolds to a function type (`def Mem := Int → Int`);
+  an element of a function sort (`Fun_Int_Int`, the encoding of higher-order values: `F true` for
+  `F : Bool → Int → Int`) becomes the function its applicator's model gives at it (equalities
+  between elements simplified: distinct elements are distinct), and a local's partial
+  application symbol (`F_p1`) its model, not the local itself. These are guesses like the rest:
+  the check decides. Two elements of a function sort that the model distinguishes can have the
+  same applicator values (the model is not extensional): a value that compares them (`if x = fun
+  x => 2 then …`) uses classical equality and stays unchecked. Elements of abstract sorts (cvc5's `(as @U_0 U)`, z3's `U!val!0`) are the closed
+  terms of the problem that the model identifies them with (`Color.red`: the constructors of an
+  enumeration), else fresh locals `a₀, a₁, …` (the letter after the type), distinct elements.
+  An algebraic number (z3's `root-obj`: `Rat` is SMT `Real`) is an irrational value; anything
+  else that does not map back is shown as the solver printed it.
+* **Datatype values.** In the `axioms` encoding of a user inductive (an abstract sort), the
+  model query also asks, breadth-first from the variables, for the constructor index
+  (`I.ctorIdx x`) and the selectors (`I.cons.t x`) down to depth 8 (at most 256 terms,
+  `Cex.Plan.shapeQs`): an element whose constructor and fields the model gives is that
+  constructor applied to the fields' values (`Cex.shapes`); the fields that are not known stay
+  abstract (a cyclic model, `l = cons 0 l`, ends at the depth). Library types (`List`, `Option`,
+  `Prod`: abstract without `smt.datatypesLibrary`) and user inductives whose values stay
+  abstract or unchecked: the same goal and facts are translated again with `smt.datatypes "smt"`
+  and `smt.datatypesLibrary` (`datatypesModel` in `Smgmt/Tactic.lean`), and the same solver
+  configuration is asked for a model of that problem (with the model query's time limit); its
+  values are constructor terms (`(cons 1 (cons 2 nil))` ↦ `[1, 2]`, `(some 3)`, `(mk 1 0)` ↦
+  `(1, 0)`). Its message replaces the first one only if its check decides (a counterexample, or
+  not one); if it does not answer `sat`, the first message stays. Either model is only a source
+  of candidate values: the check below is the same.
+* **The check.** In the context of the goal the solver saw (after `preprocess`, the splits and
+  normalisation), the values are substituted for the local variables; local instances of closed
+  types are synthesised. The parts — each hypothesis, and the negated goal — must be closed (no
+  abstract element, type or function without a value left) and decidable (a `Decidable` instance
+  is synthesised; a quantifier over an infinite type has none). Then the kernel evaluates
+  `decide (h₁ ∧ … ∧ hₙ ∧ ¬goal)`: the theorem `decide P = true := Eq.refl true` is type-checked by
+  `Environment.addDeclCore` and the resulting environment is discarded — nothing is added to the
+  user's environment, no auxiliary theorem or axiom. If `decide P` is `false` (the same with
+  `= false`), the parts are evaluated one by one: a failing hypothesis, or the goal holding,
+  means the solver's model is not a counterexample in Lean (it did not know a fact that holds in
+  Lean: a lemma, a definition — `smt only []` makes `double` uninterpreted, and its model has
+  `double 0 = 5`). If it gets stuck, the reason is guessed: an `opaque` or axiom in the part, or
+  classical choice. A local type `α : Type` whose elements occur is then checked as `Fin n` (`n`
+  the number of its elements in the model; `if`s of function values get `Fin`'s decidable
+  equality); `α : Type u` as `ULift.{u} (Fin n)` (shown as `ULift.up 0`; the check is
+  universe-polymorphic in `u`, and the `Decidable` instances of `∀`/`∃` over `ULift (Fin n)` are
+  scoped ones of `Smgmt/CexDefs.lean`, activated only in the discarded environment of the check),
+  `α : Sort u` with one element as `PUnit.{u}` (with two or more it stays abstract: `Sort u` may
+  be `Prop`). This is a counterexample to the goal, which is universally quantified over `α` (a
+  local of the preprocessed goal; its hypotheses about `α`, instances included, are part of the
+  check), but only a confirmed check is reported (a refuted one is not conclusive: the model restricted to
+  the elements it names need not satisfy an `∃` hypothesis).
+* **Proofs, where `decide` does not decide** (`Cex.proveParts`): a part without a `Decidable`
+  instance (a quantifier over `Int`, the `∀ x, ¬B` of an `∃` goal, an equality of functions, a
+  type without `DecidableEq`), or a `decide` the kernel cannot reduce. First, the decidable parts
+  are evaluated: one that fails refutes the model. Then the tactics `grind` and `smgmt` try, in
+  this order, to prove the conjunction of the parts (a counterexample) and the negation of each
+  part (a hypothesis fails, or the goal holds: not a counterexample). The proof must be closed
+  (no metavariables, no `sorry`) and is type-checked by the kernel against the statement, as
+  `decide` (`Environment.addDeclCore`, discarded environment); `collectAxioms` must find only
+  `propext`, `Classical.choice` and `Quot.sound` (no `sorryAx`, no `Lean.ofReduceBool`, no user
+  axiom). The tactics run in the empty local context (the statement is closed; the goal's
+  hypotheses must not leak in), with `Elab.async false` and `debug.skipKernelTC false` (their
+  auxiliary lemmas are kernel-checked when they are added, not in a background task), and
+  everything they do — auxiliary declarations, messages, metavariables — is discarded. `smgmt`
+  runs without counterexamples (no recursion), without trust, without `smt.dump`, and with cvc5
+  (`smt.solver`, `smt.solverArgs` reset: z3's answers are replayed through instances, which
+  failed where cvc5's certificate did not). The attempts share what is left of
+  `smt.counterexampleTimeout` (each gets an equal share of the time left for the attempts left,
+  also as `smgmt`'s `smt.timeout`/`smt.budget`; a tactic is interrupted at its share). Which
+  tactic decided is traced (`trace.smgmt.counterexample`), not shown: the guarantee is the same,
+  a kernel-checked proof. Without a proof the reason stays `decide`'s ("has a quantifier over
+  `Int` (no `Decidable` instance)").
+* **After `unknown`** (`smt.counterexampleUnknownTimeout`, 2000 ms; 0: off): when an attempt's
+  final answer is `unknown`, the attempt records its problem and a candidate search
+  (`Budget.unknownRef`), which runs only if the whole call then fails with exactly that message
+  (`evalSmtCore`): never on a proof, never on the `unsat` path, and not when the budget's
+  exhaustion is the message. The candidates, each solver call an equal share of what is left of
+  the limit: the problem with SMT-LIB datatypes (if it has abstract inductive types, as above)
+  with z3 and with cvc5 `--finite-model-find`, then the same problem with cvc5
+  `--finite-model-find` (unless the answer already had it) and with z3; a model is read after
+  `sat` or `unknown` (z3 has none after its time limit). A candidate's check gets what is left of
+  `smt.counterexampleTimeout` after the solver limit. Only a **confirmed** candidate is shown,
+  with the usual message (a kernel-checked counterexample: the goal is false); a candidate that
+  is not a counterexample, or not checked, leaves the `unknown` message (traced,
+  `trace.smgmt.counterexample`). So a failing call takes at most
+  `smt.counterexampleUnknownTimeout + smt.counterexampleTimeout` longer. Goals whose problems
+  need the lemma library's quantified facts (`xs ++ ys = ys ++ xs` with `smt`) usually stay
+  `unknown`: the solvers find no model of those within the limit.
+* **Why the preprocessed goal**: every preprocessing step keeps counterexamples. Introduced
+  binders are the goal's variables; a destructured `∃`-hypothesis keeps its witness (shown, as
+  `w✝`); clauses are equivalent to the hypothesis they replace; a split goal's hypotheses imply
+  the original ones and its target implies the original target; an `∃`-goal is `False` with the
+  hypothesis `∀ x, ¬B` (whose quantifier is usually not decidable, but often proved: see the
+  proofs above); normalisation's skolem functions are locals whose values the model gives.
+* **Time limit**: the whole check runs under `smt.counterexampleTimeout` (`withDeadline`, without
+  charging heartbeats), and the kernel checks the cancellation token: the evaluation of
+  `((List.range 2000).all fun i => (List.range 2000).all fun j => i * j + n + 1 != 0)` is
+  interrupted (a 1-s limit: the whole call takes 1.4 s; with limits of 5, 10, 20 s the kernel
+  returns after 6.5, 13, 26 s, freeing its caches; it had 7 GB resident after 20 s).
+  `Tests/Counterexample.lean` checks the 1-s case.
+* **Native evaluation** (`smt.counterexampleNative`): `decide P` is compiled and run, as `decide
+  +native` does (`addAndCompile` and `evalConst`, inside `withoutModifyingEnv`, the declaration
+  name generator restored), but without its axiom: nothing is added to the environment. It
+  trusts the compiler (and the compiled code of everything `P` uses), and it **cannot be
+  interrupted**: a native evaluation ran for 365 s despite a 2-s cancellation token, so
+  `smt.counterexampleTimeout` does not bound it.
+
+Messages (`Tests/Counterexample.lean`):
+```
+smt: the goal is false: kernel-checked counterexample
+  α := Fin 3
+  f := fun x => if x = 0 then 1 else 2
+  a := 0
+  b := 1
+smt: the solver's model is not a counterexample in Lean: hypothesis `h` fails at
+  a := 0
+the solver assumed
+  double a = 5
+hint: the solver did not know a fact that holds in Lean (…): give it more facts, e.g. `smt [lemma]`
+smt: the solver found a counterexample, not checked: value of an abstract type `List Int`
+  xs := l₀
+  ys := l₁
+  (l₀, l₁: distinct elements of `List Int`)
+the solver assumed
+  xs.length = 3
+  (xs ++ ys).length = 0
+```
 
 ### Extending: teaching `smt` about things outside its theory
 
@@ -547,7 +724,13 @@ smt_theory memArrays                      -- a bundle; active when one of its co
   replay Mem.rd_wr                        -- rewrite rules for the replay (`simp only … at *`)
   replay_tactic (apply Mem.ext; intro j)  -- tried before `grind` (array extensionality)
 ```
-Value arguments are the explicit ones that are not types, instances or proofs. The replay of a
+Value arguments are the explicit ones that are not types, instances or proofs. An application the
+template does not fit is uninterpreted (`trace.smgmt` says why): an argument of another sort than
+its parameter's, or a template that is ill-sorted on the arguments or of another sort than the
+application, as far as the sort checker knows its symbols (core, arithmetic, arrays, sets), e.g.
+`"select"` on a function of three value parameters, or on one whose application is a function
+(over-applied). A partial application (`Mem.rd m` as a function) is a lifted lambda whose
+β-axiom uses the template. The replay of a
 theory problem rewrites the hypotheses with the theory's `replay` rules, the global
 `@[smt_replay]` rules and the `@[smt_inline]` equations used, optionally runs its replay tactic,
 and closes the goal with `grind`; the solver's instances of the theory's axioms are replayed like

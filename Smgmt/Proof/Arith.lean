@@ -134,6 +134,22 @@ theorem rel_eq_mixed' (hx : cx < 0) (hy : 0 < cy) (h : cx * (x₁ - x₂) = cy *
   rw [h']
 end PolyNormRel
 
+/-! ### `arith_poly_norm_rel` between an `Int` relation and a `Rat` one
+
+When the factors are `Real` and `x₁, x₂` are `Int`, cvc5 wraps `x₁ - x₂` in `to_real`: the
+premise is `cx * ↑(x₁ - x₂) = …`. The `Int` relation is moved to `Rat` by the cast, and the
+premise's cast pushed through the difference; then the lemmas at `Rat`. -/
+section PolyNormRelCast
+variable (a b : Int)
+theorem cast_rel_le : (a ≤ b) = ((a : Rat) ≤ (b : Rat)) := propext Rat.intCast_le_intCast.symm
+theorem cast_rel_lt : (a < b) = ((a : Rat) < (b : Rat)) := propext Rat.intCast_lt_intCast.symm
+theorem cast_rel_ge : (a ≥ b) = ((a : Rat) ≥ (b : Rat)) := propext Rat.intCast_le_intCast.symm
+theorem cast_rel_gt : (a > b) = ((a : Rat) > (b : Rat)) := propext Rat.intCast_lt_intCast.symm
+theorem cast_rel_eq : (a = b) = ((a : Rat) = (b : Rat)) := propext Rat.intCast_inj.symm
+theorem mul_cast_sub (c : Rat) : c * (((a - b : Int)) : Rat) = c * ((a : Rat) - (b : Rat)) := by
+  rw [Rat.intCast_sub]
+end PolyNormRelCast
+
 /-! ### `arith_sum_ub`: sums of bounds -/
 section SumUb
 variable {a b c d : R}
@@ -213,6 +229,68 @@ theorem sgn_pair_n (hP : P < 0) (hx : ¬x = 0) : P * x * x < 0 := by
 end Sign
 
 
+/-! ### `arith_mult_abs_comparison`: `|t₁| ◇₁ |s₁|, … ⊢ |t₁ ⋯ tₙ| ◇ |s₁ ⋯ sₙ|`
+
+`|x|` is the reading of `abs`, `if x < 0 then -x else x`, with any `Decidable` instance (the
+reading's are `Classical.propDecidable`). One factor at a time: the products are left-nested. -/
+section AbsComparison
+variable {P Q t s : R}
+
+private theorem abs_nonneg' {x : R} {i : Decidable (x < 0)} : 0 ≤ @ite R (x < 0) i (-x) x := by
+  split <;> grind
+private theorem abs_pos' {x : R} {i : Decidable (x < 0)} (h : ¬x = 0) : 0 < @ite R (x < 0) i (-x) x := by
+  split <;> grind
+private theorem abs_mul' {a b : R} {i : Decidable (a * b < 0)} {ia : Decidable (a < 0)}
+    {ib : Decidable (b < 0)} :
+    @ite R (a * b < 0) i (-(a * b)) (a * b) = @ite R (a < 0) ia (-a) a * @ite R (b < 0) ib (-b) b := by
+  rcases Std.lt_trichotomy a 0 with ha | ha | ha <;> rcases Std.lt_trichotomy b 0 with hb | hb | hb
+  · have := OrderedRing.mul_pos_of_neg_of_neg ha hb; grind
+  · subst hb; grind
+  · have := OrderedRing.mul_neg_of_neg_of_pos ha hb; grind
+  · subst ha; grind
+  · subst ha; grind
+  · subst ha; grind
+  · have := OrderedRing.mul_neg_of_pos_of_neg ha hb; grind
+  · subst hb; grind
+  · have := OrderedRing.mul_pos ha hb; grind
+
+/-- `|P| > |Q|`, `|t| > |s|` ⊢ `|P t| > |Q s|` -/
+theorem abs_cmp_gt_gt {iP : Decidable (P < 0)} {iQ : Decidable (Q < 0)} {it : Decidable (t < 0)}
+    {is : Decidable (s < 0)} {iPt : Decidable (P * t < 0)} {iQs : Decidable (Q * s < 0)}
+    (h₁ : @ite R (P < 0) iP (-P) P > @ite R (Q < 0) iQ (-Q) Q)
+    (h₂ : @ite R (t < 0) it (-t) t > @ite R (s < 0) is (-s) s) :
+    @ite R (P * t < 0) iPt (-(P * t)) (P * t) > @ite R (Q * s < 0) iQs (-(Q * s)) (Q * s) := by
+  rw [abs_mul' (ia := iP) (ib := it), abs_mul' (ia := iQ) (ib := is)]
+  have q0 := abs_nonneg' (x := Q) (i := iQ)
+  have s0 := abs_nonneg' (x := s) (i := is)
+  have := OrderedRing.mul_lt_mul_of_pos_right h₁ (Std.lt_of_le_of_lt s0 h₂)
+  have := OrderedRing.mul_le_mul_of_nonneg_left (Std.le_of_lt h₂) q0
+  grind
+/-- `|P| > |Q|`, `|t| = |s| ∧ t ≠ 0` ⊢ `|P t| > |Q s|` -/
+theorem abs_cmp_gt_eq {iP : Decidable (P < 0)} {iQ : Decidable (Q < 0)} {it : Decidable (t < 0)}
+    {is : Decidable (s < 0)} {iPt : Decidable (P * t < 0)} {iQs : Decidable (Q * s < 0)}
+    (h₁ : @ite R (P < 0) iP (-P) P > @ite R (Q < 0) iQ (-Q) Q)
+    (h₂ : @ite R (t < 0) it (-t) t = @ite R (s < 0) is (-s) s ∧ ¬t = 0) :
+    @ite R (P * t < 0) iPt (-(P * t)) (P * t) > @ite R (Q * s < 0) iQs (-(Q * s)) (Q * s) := by
+  rw [abs_mul' (ia := iP) (ib := it), abs_mul' (ia := iQ) (ib := is), ← h₂.1]
+  exact OrderedRing.mul_lt_mul_of_pos_right h₁ (abs_pos' h₂.2)
+/-- `|P| > |Q|`, `|t| = |s| ∧ s ≠ 0` ⊢ `|P t| > |Q s|` -/
+theorem abs_cmp_gt_eq' {iP : Decidable (P < 0)} {iQ : Decidable (Q < 0)} {it : Decidable (t < 0)}
+    {is : Decidable (s < 0)} {iPt : Decidable (P * t < 0)} {iQs : Decidable (Q * s < 0)}
+    (h₁ : @ite R (P < 0) iP (-P) P > @ite R (Q < 0) iQ (-Q) Q)
+    (h₂ : @ite R (t < 0) it (-t) t = @ite R (s < 0) is (-s) s ∧ ¬s = 0) :
+    @ite R (P * t < 0) iPt (-(P * t)) (P * t) > @ite R (Q * s < 0) iQs (-(Q * s)) (Q * s) := by
+  rw [abs_mul' (ia := iP) (ib := it), abs_mul' (ia := iQ) (ib := is), h₂.1]
+  exact OrderedRing.mul_lt_mul_of_pos_right h₁ (abs_pos' h₂.2)
+/-- `|P| = |Q|`, `|t| = |s|` ⊢ `|P t| = |Q s|` -/
+theorem abs_cmp_eq_eq {iP : Decidable (P < 0)} {iQ : Decidable (Q < 0)} {it : Decidable (t < 0)}
+    {is : Decidable (s < 0)} {iPt : Decidable (P * t < 0)} {iQs : Decidable (Q * s < 0)}
+    (h₁ : @ite R (P < 0) iP (-P) P = @ite R (Q < 0) iQ (-Q) Q)
+    (h₂ : @ite R (t < 0) it (-t) t = @ite R (s < 0) is (-s) s) :
+    @ite R (P * t < 0) iPt (-(P * t)) (P * t) = @ite R (Q * s < 0) iQs (-(Q * s)) (Q * s) := by
+  rw [abs_mul' (ia := iP) (ib := it), abs_mul' (ia := iQ) (ib := is), h₁, h₂]
+end AbsComparison
+
 /-! ### The lemmas at `Int` and `Rat` (their own instances: no unification through `grind`'s
 instance projections when a step is replayed) -/
 
@@ -291,6 +369,33 @@ theorem sgn_pair_p_int (hP : 0 < P) (hx : ¬x = 0) : 0 < P * x * x := sgn_pair_p
 theorem sgn_pair_n_int (hP : P < 0) (hx : ¬x = 0) : P * x * x < 0 := sgn_pair_n hP hx
 end Sign_int
 
+section AbsComparison_int
+theorem abs_cmp_gt_gt_int {P Q t s : Int} {iP : Decidable (P < 0)} {iQ : Decidable (Q < 0)}
+    {it : Decidable (t < 0)} {is : Decidable (s < 0)} {iPt : Decidable (P * t < 0)}
+    {iQs : Decidable (Q * s < 0)} (h₁ : @ite Int (P < 0) iP (-P) P > @ite Int (Q < 0) iQ (-Q) Q)
+    (h₂ : @ite Int (t < 0) it (-t) t > @ite Int (s < 0) is (-s) s) :
+    @ite Int (P * t < 0) iPt (-(P * t)) (P * t) > @ite Int (Q * s < 0) iQs (-(Q * s)) (Q * s) :=
+  abs_cmp_gt_gt h₁ h₂
+theorem abs_cmp_gt_eq_int {P Q t s : Int} {iP : Decidable (P < 0)} {iQ : Decidable (Q < 0)}
+    {it : Decidable (t < 0)} {is : Decidable (s < 0)} {iPt : Decidable (P * t < 0)}
+    {iQs : Decidable (Q * s < 0)} (h₁ : @ite Int (P < 0) iP (-P) P > @ite Int (Q < 0) iQ (-Q) Q)
+    (h₂ : @ite Int (t < 0) it (-t) t = @ite Int (s < 0) is (-s) s ∧ ¬t = 0) :
+    @ite Int (P * t < 0) iPt (-(P * t)) (P * t) > @ite Int (Q * s < 0) iQs (-(Q * s)) (Q * s) :=
+  abs_cmp_gt_eq h₁ h₂
+theorem abs_cmp_gt_eq'_int {P Q t s : Int} {iP : Decidable (P < 0)} {iQ : Decidable (Q < 0)}
+    {it : Decidable (t < 0)} {is : Decidable (s < 0)} {iPt : Decidable (P * t < 0)}
+    {iQs : Decidable (Q * s < 0)} (h₁ : @ite Int (P < 0) iP (-P) P > @ite Int (Q < 0) iQ (-Q) Q)
+    (h₂ : @ite Int (t < 0) it (-t) t = @ite Int (s < 0) is (-s) s ∧ ¬s = 0) :
+    @ite Int (P * t < 0) iPt (-(P * t)) (P * t) > @ite Int (Q * s < 0) iQs (-(Q * s)) (Q * s) :=
+  abs_cmp_gt_eq' h₁ h₂
+theorem abs_cmp_eq_eq_int {P Q t s : Int} {iP : Decidable (P < 0)} {iQ : Decidable (Q < 0)}
+    {it : Decidable (t < 0)} {is : Decidable (s < 0)} {iPt : Decidable (P * t < 0)}
+    {iQs : Decidable (Q * s < 0)} (h₁ : @ite Int (P < 0) iP (-P) P = @ite Int (Q < 0) iQ (-Q) Q)
+    (h₂ : @ite Int (t < 0) it (-t) t = @ite Int (s < 0) is (-s) s) :
+    @ite Int (P * t < 0) iPt (-(P * t)) (P * t) = @ite Int (Q * s < 0) iQs (-(Q * s)) (Q * s) :=
+  abs_cmp_eq_eq h₁ h₂
+end AbsComparison_int
+
 section PolyNormRel_rat
 variable {cx cy x₁ x₂ y₁ y₂ : Rat}
 theorem rel_le_pos_rat (hx : 0 < cx) (hy : 0 < cy) (h : cx * (x₁ - x₂) = cy * (y₁ - y₂)) :
@@ -365,5 +470,32 @@ theorem sq_pos'_rat (hx : ¬x = 0) : 0 < x * x := sq_pos' hx
 theorem sgn_pair_p_rat (hP : 0 < P) (hx : ¬x = 0) : 0 < P * x * x := sgn_pair_p hP hx
 theorem sgn_pair_n_rat (hP : P < 0) (hx : ¬x = 0) : P * x * x < 0 := sgn_pair_n hP hx
 end Sign_rat
+
+section AbsComparison_rat
+theorem abs_cmp_gt_gt_rat {P Q t s : Rat} {iP : Decidable (P < 0)} {iQ : Decidable (Q < 0)}
+    {it : Decidable (t < 0)} {is : Decidable (s < 0)} {iPt : Decidable (P * t < 0)}
+    {iQs : Decidable (Q * s < 0)} (h₁ : @ite Rat (P < 0) iP (-P) P > @ite Rat (Q < 0) iQ (-Q) Q)
+    (h₂ : @ite Rat (t < 0) it (-t) t > @ite Rat (s < 0) is (-s) s) :
+    @ite Rat (P * t < 0) iPt (-(P * t)) (P * t) > @ite Rat (Q * s < 0) iQs (-(Q * s)) (Q * s) :=
+  abs_cmp_gt_gt h₁ h₂
+theorem abs_cmp_gt_eq_rat {P Q t s : Rat} {iP : Decidable (P < 0)} {iQ : Decidable (Q < 0)}
+    {it : Decidable (t < 0)} {is : Decidable (s < 0)} {iPt : Decidable (P * t < 0)}
+    {iQs : Decidable (Q * s < 0)} (h₁ : @ite Rat (P < 0) iP (-P) P > @ite Rat (Q < 0) iQ (-Q) Q)
+    (h₂ : @ite Rat (t < 0) it (-t) t = @ite Rat (s < 0) is (-s) s ∧ ¬t = 0) :
+    @ite Rat (P * t < 0) iPt (-(P * t)) (P * t) > @ite Rat (Q * s < 0) iQs (-(Q * s)) (Q * s) :=
+  abs_cmp_gt_eq h₁ h₂
+theorem abs_cmp_gt_eq'_rat {P Q t s : Rat} {iP : Decidable (P < 0)} {iQ : Decidable (Q < 0)}
+    {it : Decidable (t < 0)} {is : Decidable (s < 0)} {iPt : Decidable (P * t < 0)}
+    {iQs : Decidable (Q * s < 0)} (h₁ : @ite Rat (P < 0) iP (-P) P > @ite Rat (Q < 0) iQ (-Q) Q)
+    (h₂ : @ite Rat (t < 0) it (-t) t = @ite Rat (s < 0) is (-s) s ∧ ¬s = 0) :
+    @ite Rat (P * t < 0) iPt (-(P * t)) (P * t) > @ite Rat (Q * s < 0) iQs (-(Q * s)) (Q * s) :=
+  abs_cmp_gt_eq' h₁ h₂
+theorem abs_cmp_eq_eq_rat {P Q t s : Rat} {iP : Decidable (P < 0)} {iQ : Decidable (Q < 0)}
+    {it : Decidable (t < 0)} {is : Decidable (s < 0)} {iPt : Decidable (P * t < 0)}
+    {iQs : Decidable (Q * s < 0)} (h₁ : @ite Rat (P < 0) iP (-P) P = @ite Rat (Q < 0) iQ (-Q) Q)
+    (h₂ : @ite Rat (t < 0) it (-t) t = @ite Rat (s < 0) is (-s) s) :
+    @ite Rat (P * t < 0) iPt (-(P * t)) (P * t) = @ite Rat (Q * s < 0) iQs (-(Q * s)) (Q * s) :=
+  abs_cmp_eq_eq h₁ h₂
+end AbsComparison_rat
 
 end Smgmt.Proof.Arith

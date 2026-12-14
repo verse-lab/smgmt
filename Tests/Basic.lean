@@ -131,7 +131,11 @@ example (f : Int → Int) (h : ∀ x, f x > 0) : f 3 + f 4 > 0 := by smt
 
 /-! ## Failures -/
 
-/-- error: smt: solver returned `sat` (the goal may be false, or more lemmas are needed) -/
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  a := 0
+  b := 0
+-/
 #guard_msgs in
 example (a b : Int) : a < b := by smt
 

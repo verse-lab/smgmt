@@ -27,7 +27,9 @@
   can make cvc5 much slower on the full problem, even `unknown` (SMT-LIB's
   `FormalParaDeclVec_007`). Its replay steps end at a third of the remaining budget, a fallback
   tactic gets at most 500 ms (a bridge tactic 1 s), and certificates of more than
-  `smt.proofMaxSteps` (3000) steps are not replayed. A certificate of more than
+  `smt.proofMaxSteps` (8000; counted before the certificate is read) steps are not replayed, and
+  one of more than `smt.autoProofMaxSteps` (3000) only if the instance route, with the whole
+  budget, fails on the same answer. A certificate of more than
   `smt.autoWholeFirstSteps` (700) steps is replayed only after the instance route's first attempt
   on the same answer (the whole goal with the skolems mapped back, or the split route if that does
   not apply), capped at `smt.autoWholeFirst` (400 ms): such a certificate takes 0.3 s and more,
@@ -142,13 +144,17 @@ Survey (`SMT_DUMP_DIR`, all queries of the main/xeval/smtlib/scaling/ext suites,
 ## Limits and fallbacks
 
 * Rules without reconstruction go to the per-step fallback; BitVec (bit-blasting), strings,
-  arrays, SMT-LIB datatypes are not covered (the route fails, `auto` falls back).
-* Symbols with proof arguments need a proof from the context (`findProof`).
+  SMT-LIB datatypes are not covered (the route fails, `auto` falls back). Sets and arrays only
+  as the target of a theory's `op` templates or a handler's `@[smt_reading]`s (below), and
+  only the steps that hold for the user's operations.
+* Symbols with proof arguments need a proof from the context (`findProof`), or else, under a
+  binder, an element of their type in the goal's context (`elementOf`) for the reading's `dite`.
 * An empty Lean type: cvc5 assumes nonempty sorts; a proof that needs an element of an empty type
   is not replayable (correctly: the goal may be false).
 * Very large arithmetic certificates (thousands of theory lemmas: if-chains, SMT-LIB's
   `DutchFlag`) are slower to replay and check than the instance replay with `grind` (~2–5 ms per
-  step under load, the kernel a third of it); `auto` skips those above `smt.proofMaxSteps`.
+  step under load, the kernel a third of it, more on deep sums); `auto` replays the instances first
+  above `smt.autoProofMaxSteps` and skips certificates above `smt.proofMaxSteps`.
 * Tactics (fallbacks, bridges) run without error recovery and a proof containing `sorry` is
   rejected (a recovered error once left `sorryAx` in a proof, `Tests/ProofRecon.lean`); they run
   in a context without the reconstruction's proofs (a step proved from the assumption of an
@@ -245,6 +251,148 @@ Results (cores 0-7, load 2–8 from other jobs):
   (main, xeval), −0.09 s (smtlib). Proof mode with `smt.checkSorts`: no ill-sorted script in main,
   xeval or smtlib.
 
+## Fixes after the route comparison
+
+* **A bridge with the wrong instance (kernel rejection).** `decide_lift` was applied by `mkAppM`,
+  which synthesises the `Decidable` instance instead of taking the term's: under Veil's
+  `open Classical in smgmt` the instance of `decide (∃ … ∨ ∃ …)` became `instDecidableOr …` while
+  the goal has `Classical.propDecidable _`, and the bridge's type no longer matched the goal (the
+  bridges are not type-checked before the kernel): FloodSet `advanceRound_same_seen_if_synced`.
+  The bridge now uses the term's instance (`beq_lift` likewise its `BEq` instance).
+* **`auto`'s capped first attempt overran its cap, and a too-large certificate was rejected
+  late.** `scale_unroll_256`: the instance route's capped whole-goal attempt (400 ms) ran `grind`
+  for 5.6 s — a replay confirmed by the ground check is "not speculative" and `unspeculative`
+  lifted the cap —, then the certificate (9 581 steps) was read and rejected by
+  `smt.proofMaxSteps`, then the instance route ran out of the 20-s budget. The cap of that attempt
+  is now firm (`Budget.capped (firm := true)`, kept by `unspeculative`), and the steps a replay
+  would process are counted by a scan of the certificate's lines (`certificateSteps`, the same
+  `reachableCmds` as the replay) before it is read: above `smt.proofMaxSteps` the certificate is
+  rejected at once, and `auto` goes to the instance route without the capped attempt (14 s).
+* **The dependency scan of `step-pop` was quadratic.** Which locals go into a scope's lambda was
+  decided by scanning every local after the scope's assumption, per scope (each with a fresh
+  traversal of its type and value, and the list of `Exists.elim`s per local); cvc5 nests scopes,
+  so the same locals were scanned by every enclosing scope: `scale_unroll_64` (1 828 steps) 35 s of
+  scope scan in a 41-s replay, 86 771 locals scanned. Now `scopeDeps` looks at each local once,
+  when the next scope closes: the open scopes it depends on (`sdeps`, from its own locals and the
+  `∃` proof of an `Exists.elim` pair), and per scope the locals that depend on it (`members`); a
+  scope's own step gets its locals from those of the steps inside it, without a pass over its
+  value. 2 703 locals scanned, the scan 0.67 s (`LocalContext.erase` drops trailing empty slots,
+  so new locals may reuse the slots of erased ones: `eraseLocals` lowers the start of the next
+  scan). `Tests/ProofReconScale.lean` checks the count (at most 3 per step).
+* **Symbols with proof arguments** (`xs[i]'h`, `l.getLast h`, `⟨n, h⟩`; xeval's grind tests
+  `append_issue`, `canon_bug`, `list`, `list3`, `list_erase`, `subtype_forall_defeq`). The
+  reading of such an application without a proof at hand (under a binder) is
+  `if h : P then f … h else d`; the default `d` needed an instance `Nonempty α`, which an
+  arbitrary `α` lacks ("no element of α"). Now any element in the goal's context will do
+  (`elementOf`): a local, an instance, or a closed term of the goal of that type (the goal's own
+  `l.getLast h` or `⟨n, hn⟩`; the proofs are irrelevant). The bridges of such terms: the proof
+  argument's type as the function expects it (`hn : 1 ≤ n` is a proof of `0 < n`), congruence
+  of an application with proof arguments by its `mkCongrSimp?` theorem (the proofs cast), `∃ h :
+  P, Q h` translated as `P ∧ Q'` (`exists_prop_and_eq`), a `dite` whose condition occurs only in
+  proofs, read as an `ite` (`dite_ite_lift`), and a lemma whose body mentions its premise as a
+  proof argument (`List.getElem_cons`: the premise's local had leaked into the bridge, "the proof
+  mentions a local of the reconstruction"). All six goals are replayed without fallback tactics
+  (`Tests/ProofReconProofArgs.lean`).
+* **Larger certificates.** With the linear scope scan the replay is linear in the certificate;
+  what grows faster is the kernel's check (and hoisting, assembly) of arithmetic certificates
+  over deep sums. Proof route with no step limit (`lake lean`, load 4–8 from other jobs; total /
+  replay s, of which kernel s): `heap_32` 3 600 steps 1.3 / 1.0 / 0.2, `chain_64` 3 610 3.4 / 3.2 /
+  1.7, `frame_32` 4 019 1.8 / 1.3 / 0.3, `DutchFlag` 4 330 1.9 / 1.3 / 0.2, `append_64` 4 369
+  10.9 / 7.6 / 4.1, `cases_8` 4 823 1.2 / 1.1 / 0.2, `unroll_128` 4 859 16.7 / 15.1 / 9.2,
+  `chain_128` 7 074 15.2 / 14.8 / 6.5, `heap_64` 7 152 3.9 / 2.7 / 0.5, `frame_64` 7 987
+  6.7 / 4.9 / 0.8, `quant_256` 8 183 3.3 / 2.1 / 0.4, `unroll_256` 9 595 72.8 / 65.5 / 23.9,
+  `chain_256` 13 850 75.5 / 74.2 / 29.6; the instance route 0.2–3.8 s on all of them but
+  `unroll_256` (9.6 s) and `DutchFlag` (2.9 s). `smt.proofMaxSteps` is now 8 000 (the forced
+  `proof` route solves these up to `quant_256`), and `auto` replays a certificate of more than
+  `smt.autoProofMaxSteps` (3 000) steps only if the instance route fails on the same answer
+  (`evalSmtCore`'s deferred path, as for small problems): a large certificate is rarely faster.
+
+* **Bridges through `@[smt_inline]` equations.** `theoryApp?` translates `iabs x` as the
+  right-hand side of its inline equation (an `if`), and records the equation
+  (`TransState.usedInlines`), but the bridges only knew congruence: "cannot bridge goal:
+  ¬iabs (x + y) ≤ … to ¬(if x + y < 0 then …) ≤ …" (`ext_h_abs_1/2/3`, registered mode). `bInline`
+  (in `bTerm` and `bProp`, before congruence) rewrites an application whose head differs from the
+  reading's by one of the used equations (`=` or `↔`, `propext`) and bridges the right-hand side;
+  the bridges' context (`BCtx`) now carries the equations with the `Nat` guards. `ext_h_abs_1/2`
+  proved in proof mode; `ext_h_abs_3` gets past the bridge and fails at an `arith_poly_norm_rel`
+  step (`(x ≥ -1 * x + 1) = (↑x ≥ 1 / 2)`, a mixed `Int`/`Rat` relation: not a bridge).
+
+* **Bridges through definitions unfolded to expose a `∀`.** Hypotheses and given facts whose
+  type is a `Prop`-valued definition are also translated unfolded (`unfoldPiHead`, `Tactic.lean`:
+  `h : IsPerm xs ys` as `∀ a, cnt a xs = cnt a ys`), with the same proof `h`, whose type is the
+  folded one: "cannot bridge H1_h: IsPerm xs ys to ∀ (a!0 : Int), ↑(cnt a!0 xs) = ↑(cnt a!0 ys)"
+  (`ext_bag_2/3`, hints and registered). `bProp` unfolds the fact the same way (`unfoldPiHead`)
+  when the reading is a `∀` and the fact is an application, and bridges the unfolding (the
+  equation's type is the folded one up to δ, checked by the kernel). `ext_bag_2/3` proved in proof
+  mode, both modes.
+
+* **Bridges with proof arguments in the bench goals.** xeval `gt_15700_L18` (`headPos xs h`'s
+  equation lemma, the premise `h` used in the body) and the four bridges of `ext_index_5` that took
+  the bridge tactic (`(a.set i v hi)[j]` read with `Int.toNat ↑i` and `if`s: `Array.set a` is
+  dependent, `congr` failed on the changed proof arguments; the bridge time 330–350 ms, 0.58 s
+  under load) are bridged natively (premise proofs substituted, `mkCongrSimp?`
+  congruence): `ext_index_5`'s bridges 5 ms, no tactic. Regression tests for these goals in
+  `Tests/ProofReconBridgeDefs.lean`.
+* **`arith_poly_norm_rel` between an `Int` relation and its `Rat` form.** With `Real` scaling
+  factors and `Int` sides, CPC wraps the difference in `to_real`: `-1/2 * ↑(2 * x - 1) = -1 * (↑x -
+  1/2) ⊢ (2 * x ≥ 1) = (↑x ≥ 1/2)`. The scaled-relation lemmas did not unify with the `Int` side,
+  pushing all casts in (`simp`) broke the shape, and the fallback tactics failed (also with a 30-s
+  limit). Moreover `decideProof?` could not prove the sign of a `Rat` constant such as `-(1/2) < 0`
+  (`Rat`'s order does not evaluate in `whnf`), so no `Rat` lemma with a fractional factor
+  applied. Now (`polyNormRelCast?`) an `Int` side is moved to `Rat` by `Arith.cast_rel_*`, the
+  premise's `cx * ↑(x₁ - x₂)` rewritten into `cx * (↑x₁ - ↑x₂)` (`Arith.mul_cast_sub`), and the
+  `Rat` lemmas applied; a `Rat` comparison of constants is evaluated by `ratValue?` (no longer
+  through a cast of `Int` division, which rounds) and proved by `decide` checked by the kernel. xeval
+  `gt_ground_pat_issue_L42`, ext `ext_h_abs_3` (hints), `ext_hof_4` (hints and registered) now
+  replay with no fallback.
+* **`arith_mult_abs_comparison` had no reconstruction.** `|t₁| ◇₁ |s₁|, …, |tₙ| ◇ₙ |sₙ| ⊢
+  |t₁ ⋯ tₙ| ◇ |s₁ ⋯ sₙ|` (`|x|` read `if x < 0 then -x else x`; each premise `|tᵢ| > |sᵢ|`, or
+  `|tᵢ| = |sᵢ| ∧ tᵢ ≠ 0` for `>`, `|tᵢ| = |sᵢ|` for `=`) went to the fallback tactics, which failed
+  on the products' `if`s (ext `ext_nonlin_2`, xeval `gt_11515_L43`; `ext_bits_2` passed by
+  `grind`). Now `absComparison?` chains one factor at a time with the lemmas `Arith.abs_cmp_*`
+  (`|P| > |Q|` and `|t| > |s|`, or `|t| = |s| ∧ t ≠ 0` (or `s ≠ 0`), give `|P t| > |Q s|`;
+  `=` with `=`; stated once for an ordered ring with any `Decidable` instances, specialised at
+  `Int` and `Rat`), the products left-nested as the reading of `*`. `ext_nonlin_2` (hints and
+  registered), `gt_11515_L43` and `ext_bits_2` replay with no fallback.
+* **The theories of sets and arrays had no reading.** `phiFor` (`Read.lean`) knew uninterpreted
+  symbols, constructor indices and the built-in operators only, so a certificate with the SMT
+  operators that an `smt_theory`'s `op` templates produce failed at once ("unsupported operator
+  `@list` at [Int]", `set.inter`, `set.subset`, `set.member` at `[Int, MSet Int]`, `store`/`select`
+  at `[Mem, Int, Int]`): ext-registered `ext_h_set_1–4`, `ext_h_store_1–3`. Now the templates are
+  readings too (`Theory.lean`: `readingOfTemplate`, `TheoryState.readings`, from a bare symbol
+  `"select"`, `"(op $i …)"`, `"(as set.empty $sort)"`): `(select m i)` reads as `Mem.rd m i`, the
+  other parameters (types, instances) by unification with the argument types (`instReading`, so
+  `Φ` still depends only on the operator and the argument types). cvc5's own set operators are
+  derived from the user's (`theoryBody`): `set.singleton x` as `insert x ∅`, the n-ary
+  `(set.insert (@list x₁ …) S)` as nested insertions; the extensionality skolems
+  `@sets_deq_diff A B` / `@array_deq_diff A B` as `ε x, ¬ mem x A = mem x B`. The theory steps
+  (`sets-union-member`, `sets-insert-elim`, `sets-subset-elim`, `array-read-over-write`,
+  `arrays_read_over_write`, `array-store-overwrite`, …: `theoryRule?`) are proved definitionally
+  or by `Meta.simp` (`theoryStep`; first with basic logic, then with the default simp set) with
+  the theory's `replay` rules, `@[smt_replay]` lemmas, the step's premises (`¬a = b` both ways),
+  AC of `∨`/`∧`, and extensionality: an equation `A = B` of a type that unfolds to `α → β`, whose
+  membership / read unfolds to application, becomes `∀ x, mem x A = mem x B` (`ext_eq_of`, the
+  extensionality by `funext`, type-checked: `theoryExt?`); `sets_ext`/`arrays_ext` by
+  `deq_diff_ne` (`extStep`). A type without such extensionality gets no rewrite, and a step that
+  needs it fails (correctly: it may be false for that type). The bridges got a last resort
+  (`bUnfold`): one δ-step of a non-recursive predicate of the fact (not an instance or class
+  method) that the translation unfolded: `MSet.Sub t u` ↦ `∀ y, mem y t → mem y u`
+  (`ext_h_set_3`), and also the bag benchmark's `IsPerm xs ys` ↦ `∀ a, ↑(cnt a xs) = ↑(cnt a ys)`
+  (`ext_bag_2/3`, "cannot bridge" before). Ext-registered in proof mode: 56 → 65 of 74 with this
+  change, ext-hints 68 → 70, nothing lost.
+* **Programmatic handlers: `@[smt_reading]` and `@[smt_bridge]`.** A handler's output
+  (`bench/ExtHandlers.lean`: `Std.HashMap K V` ↦ `(Array K (Option V))`, `insert` ↦ `store m k
+  (some v)`, `erase` ↦ `store m k none`, `m[k]?` ↦ `select`) cannot be inverted from the handler,
+  so the certificate's `store` at `[Std.HashMap Int Int, Int, Option Int]` had no reading
+  (`ext_h_hashmap_1–3`). A handler now declares the readings of the operators it produces,
+  `@[smt_reading "store"] def readStore (m) (k) : Option V → HashMap K V | some v => m.insert k v
+  | none => m.erase k` (bridged by unfolding: `bUnfold` unfolds a reading on the reading's side,
+  and `theoryStep` unfolds them before its `simp`), and equations for encodings that are not
+  definitional, `@[smt_bridge] (m.contains k = true) = ¬ readSelect m k = none` (`bLemma`, tried
+  first in `bProp`). `ext_h_hashmap_1/2` replay; `ext_h_hashmap_3` does not: its certificate uses
+  `array-store-overwrite`, `(m.insert a x).erase a = m.erase a`, which is false for `Std.HashMap`
+  as a structure (no extensionality; the instance route proves the goal).
+
 ## Tests
 
 `Tests/ProofRecon.lean` (per rule family, strict: `smt.proofFallback false`, which also disables
@@ -252,4 +400,8 @@ the bridge tactic; bridges; the `sorry` regression), `Tests/ProofReconDupSteps.l
 `Tests/ProofReconScopeSkolem.lean` (Veil goals whose certificates repeat step ids or use skolems
 inside scopes, in proof mode); fix1: `Tests/ProofReconBridge.lean`, `Tests/ProofReconTypes.lean`,
 `Tests/ProofReconClosure.lean`, `Tests/ProofReconRoute.lean`, `Tests/ScriptNames.lean`,
-`Tests/NameGen.lean` (the fixed advance).
+`Tests/NameGen.lean` (the fixed advance); after the route comparison: `Tests/ProofReconBridge.lean`
+(`ProofReconBridgeDecide`), `Tests/ProofReconRoute.lean` (`ProofReconRouteSteps`, the firm cap;
+`ProofReconRouteAutoMax`), `Tests/ProofReconScale.lean`, `Tests/ProofReconProofArgs.lean`,
+`Tests/ProofReconBridgeDefs.lean` (bridges through the translation's unfoldings),
+`Tests/ProofReconArith.lean` (arithmetic rules), `Tests/ProofReconTheories.lean` (sets, arrays, a `Std.HashMap` handler's readings).

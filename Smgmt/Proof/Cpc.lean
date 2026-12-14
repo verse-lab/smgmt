@@ -185,6 +185,89 @@ structure CpcProof where
   consts : Array (String × SExpr) := #[]
   deriving Inhabited
 
+/-- cvc5 may print a subproof again, under the same step ids, e.g. inside two scopes: every
+definition gets a unique id, references are to the latest definition. -/
+def uniqueIds (out : Array Cmd) : Array Cmd := Id.run do
+  let mut cur : Std.HashMap String String := {}
+  let mut seen : Std.HashMap String Nat := {}
+  let mut out' := #[]
+  for c in out do
+    let ren (ps : Array String) := ps.map fun p => cur.getD p p
+    let fresh (i : String) : String × Std.HashMap String Nat :=
+      match seen[i]? with
+      | some k => (s!"{i}#{k}", seen.insert i (k + 1))
+      | none => (i, seen.insert i 1)
+    match c with
+    | .assume i f =>
+      let (i', s') := fresh i; seen := s'; cur := cur.insert i i'; out' := out'.push (.assume i' f)
+    | .assumePush i f =>
+      let (i', s') := fresh i; seen := s'; cur := cur.insert i i'; out' := out'.push (.assumePush i' f)
+    | .step i cn r ps as =>
+      let ps := ren ps
+      let (i', s') := fresh i; seen := s'; cur := cur.insert i i'; out' := out'.push (.step i' cn r ps as)
+    | .stepPop i cn r ps as =>
+      let ps := ren ps
+      let (i', s') := fresh i; seen := s'; cur := cur.insert i i'; out' := out'.push (.stepPop i' cn r ps as)
+  return out'
+
+/-- The commands that the last one depends on (cvc5 prints every input assertion), with the
+`assume-push` of every `step-pop` among them (a scope is replayed whole), and `step-pop` ↦ its
+`assume-push`. -/
+def reachableCmds (cmds : Array Cmd) : Std.HashSet String × Std.HashMap String String := Id.run do
+  let some last := cmds.back? | return ({}, {})
+  let mut byId : Std.HashMap String Nat := {}
+  for h : i in [0:cmds.size] do byId := byId.insert cmds[i].id i
+  let mut stack : Array String := #[]
+  let mut pushOf : Std.HashMap String String := {}
+  let mut popOf : Std.HashMap String String := {}
+  for cmd in cmds do
+    match cmd with
+    | .assumePush id _ => stack := stack.push id
+    | .stepPop id .. =>
+      if let some p := stack.back? then
+        pushOf := pushOf.insert id p
+        popOf := popOf.insert p id
+      stack := stack.pop
+    | _ => pure ()
+  let mut reach : Std.HashSet String := {}
+  let mut todo := #[last.id]
+  while h : todo.size > 0 do
+    let id := todo.back
+    todo := todo.pop
+    if reach.contains id then continue
+    reach := reach.insert id
+    if let some q := pushOf[id]? then todo := todo.push q
+    if let some q := popOf[id]? then todo := todo.push q
+    let some i := byId[id]? | continue
+    match cmds[i]! with
+    | .step _ _ _ ps _ | .stepPop _ _ _ ps _ => todo := todo ++ ps
+    | _ => pure ()
+  return (reach, pushOf)
+
+/-- The number of commands a replay of the certificate in cvc5's output `out` would process
+(`reachableCmds`), by a scan of its lines (one command per line), without parsing its terms: a
+cheap check against `smt.proofMaxSteps` before the replay (or before `auto` commits to it). -/
+def certificateSteps (out : String) : Nat := Id.run do
+  let mut cmds : Array Cmd := #[]
+  for line in out.splitOn "\n" do
+    let l := line.trimAscii.toString
+    let kind :=
+      if l.startsWith "(step-pop " then 3 else if l.startsWith "(step " then 2
+      else if l.startsWith "(assume-push " then 1 else if l.startsWith "(assume " then 0 else 4
+    if kind == 4 then continue
+    let toks := l.splitOn " "
+    let some id := toks[1]? | continue
+    let id := if id.endsWith ")" then (id.dropEnd 1).toString else id
+    let prem : Array String := match l.splitOn ":premises (" with
+      | [_, r] => ((r.splitOn ")")[0]!.splitOn " ").toArray.filter (!·.isEmpty)
+      | _ => #[]
+    cmds := cmds.push <| match kind with
+      | 0 => .assume id 0
+      | 1 => .assumePush id 0
+      | 2 => .step id none "" prem #[]
+      | _ => .stepPop id none "" prem #[]
+  return (reachableCmds (uniqueIds cmds)).1.size
+
 /-- Parse the step-keyword arguments `:rule r :premises (…) :args (…)`. -/
 private def stepAttrs (xs : List SExpr) : ConvM (String × Array String × Array Nat) := do
   let mut rule := ""
@@ -239,29 +322,7 @@ def CpcProof.ofSExprs (cmds : List SExpr) (dag : Dag := {}) : Except String CpcP
       | other => throw s!"unexpected proof command {other}"
     return (out, consts)
   let ((out, consts), st) ← go.run { dag }
-  -- (cvc5 may print a subproof again, under the same step ids, e.g. inside two scopes: every
-  -- definition gets a unique id, references are to the latest definition)
-  let mut cur : Std.HashMap String String := {}
-  let mut seen : Std.HashMap String Nat := {}
-  let mut out' := #[]
-  for c in out do
-    let ren (ps : Array String) := ps.map fun p => cur.getD p p
-    let fresh (i : String) : String × Std.HashMap String Nat :=
-      match seen[i]? with
-      | some k => (s!"{i}#{k}", seen.insert i (k + 1))
-      | none => (i, seen.insert i 1)
-    match c with
-    | .assume i f =>
-      let (i', s') := fresh i; seen := s'; cur := cur.insert i i'; out' := out'.push (.assume i' f)
-    | .assumePush i f =>
-      let (i', s') := fresh i; seen := s'; cur := cur.insert i i'; out' := out'.push (.assumePush i' f)
-    | .step i cn r ps as =>
-      let ps := ren ps
-      let (i', s') := fresh i; seen := s'; cur := cur.insert i i'; out' := out'.push (.step i' cn r ps as)
-    | .stepPop i cn r ps as =>
-      let ps := ren ps
-      let (i', s') := fresh i; seen := s'; cur := cur.insert i i'; out' := out'.push (.stepPop i' cn r ps as)
-  let out := out'
+  let out := uniqueIds out
   let mut byId := {}
   for h : i in [0:out.size] do byId := byId.insert out[i].id i
   return { dag := st.dag, cmds := out, byId, consts }

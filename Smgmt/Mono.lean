@@ -82,11 +82,15 @@ partial def collectOccs (e : Expr) : StateT (Array Occ) MetaM Unit := do
     match fn with
     | .const c _ =>
       let kp ← keyPositions c
+      let bis := binderInfos (← getConstInfo c).type
       let mut keys := #[]
       for h : i in [0:args.size] do
         if kp.getD i false then
           let a := args[i]
-          unless a.hasLooseBVars do keys := keys.push (i, a)
+          -- (up to reducible unfolding, as the keys of the translation: `normKeyArg`; with
+          -- `abbrev St := List Int`, `@g St xs` and `@g (List Int) ys` give one instance)
+          unless a.hasLooseBVars do
+            keys := keys.push (i, ← normKeyArg a (bis.getD i .default).isInstImplicit)
         else collectOccs args[i]
       modify (·.push { c, keys })
     | _ => collectOccs fn; for a in args do collectOccs a

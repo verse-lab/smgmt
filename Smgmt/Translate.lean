@@ -143,6 +143,13 @@ structure TransState where
   ctorSyms : Std.HashMap (String × Name) FunSym := {}
   /-- Selectors of SMT datatypes that encode Lean *structures*: (sort, field index) ↦ symbol. -/
   selSyms : Std.HashMap (String × Nat) String := {}
+  /-- The `Nat` fields of SMT-LIB datatypes (`smt.datatypes "smt"`), by sort: (constructor,
+  selector). Their guards are ground (`natFieldGuards`): `∀ x, is-c x → sel x ≥ 0` is false over
+  the SMT datatype, which has `(some (- 1))`. -/
+  dtNatSels : Std.HashMap String (Array (String × String)) := {}
+  /-- The constructors of datatype sorts in the `axioms` encoding, in the order of their index
+  (`ctorIdxSyms`), each with its selectors: for counterexamples, which query them. -/
+  dtCtorSels : Std.HashMap String (Array (String × Array String)) := {}
   /-- Constructor index functions of datatype sorts (`smt.datatypes "axioms"`). -/
   ctorIdxSyms : Std.HashMap String String := {}
   /-- Enumeration sorts with their exhaustiveness fact (`exhaustivenessFact`, a proof of
@@ -163,6 +170,11 @@ structure TransState where
   replayTactics : Array String := #[]
   /-- the quantifiers below the prenex binders of the facts, by bound variable (`QuantInfo`) -/
   quants : Std.HashMap String QuantInfo := {}
+  /-- Conversion symbols between two sorts of definitionally equal types (`castTo`): (from, to)
+  ↦ (conversion, inverse). -/
+  casts : Std.HashMap (SExpr × SExpr) (String × String) := {}
+  /-- The axioms of the conversions sent so far (`castTo`). -/
+  castAxioms : Std.HashSet SExpr := {}
 
 abbrev TransM := StateRefT TransState MetaM
 
@@ -404,6 +416,63 @@ private def typeDisplayName (ty : Expr) : MetaM String := do
 /-- Wrap a translation of a `Nat`-typed quantified variable with its guard. -/
 def natGuard (x : SExpr) : SExpr := .list [.atom ">=", x, .atom "0"]
 
+/-- The ground terms of `t` whose head symbol has a result sort in `resSort` (with the sort);
+`bound`: the quantifier- and `let`-bound variables in scope. -/
+partial def groundTermsOf (resSort : Std.HashMap String String) (bound : List String) (t : SExpr)
+    (acc : Array (SExpr × String)) : Array (SExpr × String) :=
+  match t with
+  | .atom a => if bound.contains a then acc else match resSort[a]? with
+    | some srt => acc.push (t, srt)
+    | none => acc
+  | .list xs =>
+    let binder? : Option (List String × List SExpr) := match xs with
+      | .atom q :: .list bs :: rest =>
+        if q == "forall" || q == "exists" || q == "let" then
+          some (bs.filterMap (fun | .list (.atom v :: _) => some v | _ => none), rest)
+        else none
+      | _ => none
+    match binder? with
+    | some (names, rest) => rest.foldl (fun acc x => groundTermsOf resSort (names ++ bound) x acc) acc
+    | none =>
+      -- (the head is a function symbol, not a term)
+      let acc := match xs with
+        | .atom _ :: args => args.foldl (fun acc x => groundTermsOf resSort bound x acc) acc
+        | _ => xs.foldl (fun acc x => groundTermsOf resSort bound x acc) acc
+      match xs with
+      | .atom f :: _ :: _ =>
+        match resSort[f]? with
+        | some srt => if !t.anyAtom (bound.contains ·) then acc.push (t, srt) else acc
+        | none => acc
+      | _ => acc
+
+/-- The ground guards of the `Nat` fields of SMT-LIB datatypes (`TransState.dtNatSels`): for each
+ground term `t` of the problem (`terms`, the assertions; a declared constant, or an application of
+a declared function without quantifier-bound variables) whose sort `D` has them,
+`is-c t → sel t ≥ 0`. Such a term is the translation of a Lean term, whose `Nat` fields are
+non-negative. Not for all arguments of a function (`∀ xs, is-c (f xs) → sel (f xs) ≥ 0`): they
+range over the datatype's junk too (`(some (- 1))`), which a lemma can relate to the result
+(`∀ a, getD none a = a`: `unsat`). One level: the fields of `(tail xs)` are not guarded; the
+solver's models may have negative `Nat`s there, which the counterexample check rejects. -/
+def natFieldGuards (decls terms : Array SExpr)
+    (dtNatSels : Std.HashMap String (Array (String × String))) : Array SExpr := Id.run do
+  if dtNatSels.isEmpty then return #[]
+  let mut resSort : Std.HashMap String String := {}
+  let mut out : Array SExpr := #[]
+  let mut seen : Std.HashSet SExpr := {}
+  for d in decls do
+    if let .list [.atom "declare-fun", .atom f, .list _, .atom srt] := d then
+      if dtNatSels.contains srt then resSort := resSort.insert f srt
+  let mut found : Array (SExpr × String) := #[]
+  for t in terms do found := groundTermsOf resSort [] t found
+  for (t, srt) in found do
+    if seen.contains t then continue
+    seen := seen.insert t
+    let some sels := dtNatSels[srt]? | continue
+    let gs := sels.toList.map fun (c, sel) =>
+      SExpr.list [.atom "=>", .list [.list [.atom "_", .atom "is", .atom c], t], natGuard (.list [.atom sel, t])]
+    out := out.push (match gs with | [g] => g | gs => .list (.atom "and" :: gs))
+  return out
+
 /-- Is `n` declared in the Lean core library (`Init`, `Std`, `Lean`)? -/
 def isLibraryDecl (n : Name) : CoreM Bool := do
   let env ← getEnv
@@ -450,6 +519,40 @@ def binderInfos (ty : Expr) : List BinderInfo :=
   | .forallE _ _ b bi => bi :: binderInfos b
   | _ => []
 
+/-- For each of the first `n` binders of the type `ty` (and, at index `n`, the type after them):
+the earlier binders its type mentions (syntactically; see `valSortDeps`). -/
+def sortDeps (ty : Expr) (n : Nat) : Array (Array Nat) := Id.run do
+  let mut out := #[]
+  let mut t := ty
+  for i in [0:n + 1] do
+    let d := if i < n then (match t with | .forallE _ d _ _ => d | _ => .sort .zero) else t
+    out := out.push (((List.range i).filter fun j => d.hasLooseBVar (i - 1 - j)).toArray)
+    if let .forallE _ _ b _ := t then t := b else if i < n then t := .sort .zero
+  return out
+
+/-- The value positions `vals` of the application `c args` that the type of a later value argument
+or of the result mentions, with the other arguments instantiated and β-reduced (`n` for
+`f (n : Nat) (i : Fin n)`; not the discriminant `x` of a matcher application whose motive is
+constant: `motive x` is then `Nat`). -/
+partial def valSortDeps (c : Name) (us : List Level) (args : Array Expr) (vals : Array Nat) :
+    MetaM (Array Nat) := do
+  let cinfo ← getConstInfo c
+  go (cinfo.type.instantiateLevelParams cinfo.levelParams us) 0 #[] #[]
+where
+  go (ty : Expr) (i : Nat) (xs : Array (Nat × Expr)) (acc : Array Nat) : MetaM (Array Nat) := do
+    let mentioned (t : Expr) (acc : Array Nat) : MetaM (Array Nat) := do
+      let t ← Core.betaReduce t
+      return acc ++ xs.filterMap fun (j, x) =>
+        if t.containsFVar x.fvarId! && !acc.contains j then some j else none
+    if h : i < args.size then
+      let ty ← if ty.isForall then pure ty else whnf ty
+      let .forallE n d b _ := ty | return acc
+      if vals.contains i then
+        let acc ← mentioned d acc
+        withLocalDeclD n d fun x => go (b.instantiate1 x) (i + 1) (xs.push (i, x)) acc
+      else go (b.instantiate1 args[i]) (i + 1) xs acc
+    else mentioned ty acc
+
 /-- `fun (x₁ : d₁) … (xₙ : dₙ) => head x₁ … xₙ` (the `dᵢ` are closed). -/
 def mkKeyLambda (head : Expr) (doms : Array Expr) : Expr := Id.run do
   let n := doms.size
@@ -458,25 +561,63 @@ def mkKeyLambda (head : Expr) (doms : Array Expr) : Expr := Id.run do
     body := .lam `x doms[n - 1 - i]! body .default
   return body
 
+/-- For a type `ty` (in reducible whnf, a constant application) that is a non-dependent
+function type (from a value domain) only up to unfolding `def`s (`def IntFn := Int → Int`, also
+`def F := IntFn`): `ty` with its head definition unfolded once. `none` for any other type
+(`def MyInt := Int` stays an abstract sort: Lean does not unfold a `def` by itself) and for a
+type with an `@[smt_sort]` template (`def Mem := Int → Int` with `(Array Int Int)`). -/
+def defFunType? (ty : Expr) : MetaM (Option Expr) := withTransparency .default do
+  let .const c _ := ty.getAppFn | return none
+  if (← getTheoryState).sortTmpl.contains c then return none
+  let .forallE _ dom cod _ ← whnf ty | return none
+  if cod.hasLooseBVars || (← isProp' dom) then return none
+  unfoldDefinition? ty
+
 /-- A type with its reducible definitions unfolded, at the head and in type arguments and
 non-dependent function domains/codomains (`abbrev State := List (Var × Val)`: `State`,
 `List (Var × Val)` and `Option State` vs. `Option (List (Var × Val))` must be one sort each,
 otherwise terms that Lean identifies by unfolding get different SMT sorts — an ill-sorted `ite`
-or `=`). Value arguments (`Fin n`) are left alone. -/
-partial def normType (ty : Expr) : MetaM Expr := do
+or `=`). Value arguments (`Fin n`) are left alone. So are `def`s, except a non-dependent function
+type behind one (`defFunType?`): Lean unfolds `def IntFn := Int → Int` to type-check `f x` for
+`f : IntFn`, so `IntFn` must be a function sort (with an applicator), and the one of `Int → Int`.
+With `defFuns := false`, only reducible definitions are unfolded (the type arguments of keys,
+`normKeyArg`: `grind` identifies `@g St x` with `@g (List Int) x`, not `@g IntFn f` with
+`@g (Int → Int) f`). -/
+partial def normType (ty : Expr) (defFuns := true) : MetaM Expr := do
   let ty ← whnfR (← instantiateMVars ty).cleanupAnnotations
   match ty with
   | .forallE n d b bi =>
     if b.hasLooseBVars then return ty
-    return .forallE n (← normType d) (← normType b) bi
+    return .forallE n (← normType d defFuns) (← normType b defFuns) bi
   | _ =>
     let fn := ty.getAppFn
     unless fn.isConst do return ty
+    if defFuns && !ty.hasLooseBVars && !ty.hasMVar then
+      if let some ty' ← defFunType? ty then return ← normType ty'
     let args ← ty.getAppArgs.mapM fun a => do
       if a.hasLooseBVars || a.hasMVar then return a
       let isTy ← (try return (← whnfR (← inferType a)).isSort catch _ => pure false)
-      if isTy then normType a else return a
+      if isTy then normType a defFuns else return a
     return mkAppN fn args
+
+/-- A type or instance argument of a function symbol's key (`mkAbstractedKey`) with its types up
+to reducible unfolding (`normType (defFuns := false)`; in an instance, its type arguments): with
+`abbrev St := List Int`, `@g St xs` and `@g (List Int) ys` (also `xs ++ ys` at `St`, whose
+instance is `@instHAppendOfAppend St …`) are one symbol, as they are one sort. Other arguments
+(values, propositions) are left alone. -/
+partial def normKeyArg (a : Expr) (inst : Bool := false) : MetaM Expr := do
+  if a.hasLooseBVars || a.hasMVar then return a
+  if inst then
+    -- an instance `c args`: its type and instance arguments (by `c`'s binders)
+    let .const c _ := a.getAppFn | return a
+    let some ci := (← getEnv).find? c | return a
+    let bis := binderInfos ci.type
+    let args ← a.getAppArgs.mapIdxM fun i x => normKeyArg x (bis.getD i .default).isInstImplicit
+    return mkAppN a.getAppFn args
+  let some aTy ← (try some <$> inferType a catch _ => pure none) | return a
+  let aTyW ← whnfR aTy
+  if aTyW.isSort && !aTyW.isProp then return ← normType a (defFuns := false)
+  return a
 
 /-- A projection of a constructor application, reduced: `S.fᵢ ps (S.mk ps a₁ … aₙ) ys` (also a
 class projection: `@Bg.wb node nset (Bg.mk wb member ax) n`) and `Expr.proj S i (S.mk …)` give
@@ -733,19 +874,27 @@ partial def datatypeSort (ty tyW : Expr) : TransM (Option SExpr) := do
           modify fun st => { st with
             selSyms := st.selSyms.insert (dtName, i) sName
             symFuns := st.symFuns.insert sName { name := sName, key := sKey, arity := 1 } }
-      -- `Nat` fields: the selector is non-negative (on that constructor)
+      -- `Nat` fields: the selector is non-negative (on that constructor). Over an abstract sort
+      -- (`axioms`), whose elements are Lean values, for all elements; over an SMT datatype,
+      -- which also has `(c (- 1))`, only for the problem's terms of the sort (`natFieldGuards`;
+      -- the universal guard made every such problem `unsat`)
       if ← isNatType d then
         let x := SExpr.atom "x"
         let g := natGuard (.list [.atom sName, x])
-        if ctors.size == 1 then
-          axs := axs.push (.list [.atom "forall", .list [.list [x, dt]], g])
-        else if !axioms then
-          axs := axs.push (.list [.atom "forall", .list [.list [x, dt]],
-            .list [.atom "=>", .list [.list [.atom "_", .atom "is", .atom cName], x], g]])
+        if axioms then
+          if ctors.size == 1 then
+            axs := axs.push (.list [.atom "forall", .list [.list [x, dt]], g])
+        else
+          modify fun st => { st with
+            dtNatSels := st.dtNatSels.insert dtName ((st.dtNatSels.getD dtName #[]).push (cName, sName)) }
     ctorDecls := ctorDecls.push (.list (.atom cName :: sels.toList))
     modify fun st => { st with
       ctorSyms := st.ctorSyms.insert (dtName, c) f
       symFuns := st.symFuns.insert cName f }
+    if axioms then
+      let selNames := sels.filterMap fun | .list [.atom n, _] => some n | _ => none
+      modify fun st => { st with
+        dtCtorSels := st.dtCtorSels.insert dtName ((st.dtCtorSels.getD dtName #[]).push (cName, selNames)) }
   if axioms && enum && ctors.size > 1 then
     axs := axs.push (.list (.atom "distinct" :: ctorNames.toList))
   -- exhaustiveness of an enumeration, as a proved fact (the solver's instances are replayed)
@@ -786,6 +935,87 @@ def opaqueConst (e : Expr) : TransM SExpr := do
     modify fun st => { st with auxAsserts := st.auxAsserts.push (natGuard (.atom nm)) }
   return .atom nm
 
+/-- The conversion symbols between the sorts `sa` (of `aTy`) and `se` (of `expTy`) of
+definitionally equal types (`castTo`): `(cast, back)`, declared on first use. In Lean both are the
+identity (key `fun x : aTy => x`), so they are inverse bijections. -/
+def castSyms (aTy expTy : Expr) (sa se : SExpr) : TransM (String × String) := do
+  if let some f := (← get).casts[(sa, se)]? then return f
+  let decl (fromTy : Expr) (sf st : SExpr) : TransM String := do
+    let nm ← freshName s!"cast_{sf}_{st}"
+    let f : FunSym := { name := nm, key := .lam `x fromTy (mkBVar 0) .default, arity := 1 }
+    modify fun s => { s with
+      decls := s.decls.push (.list [.atom "declare-fun", .atom nm, .list [sf], st])
+      symFuns := s.symFuns.insert nm f }
+    return nm
+  let c ← decl aTy sa se
+  let b ← decl expTy se sa
+  modify fun s => { s with casts := s.casts.insert (sa, se) (c, b) |>.insert (se, sa) (b, c) }
+  return (c, b)
+
+/--
+The translation `s` of the term `a` at a position of type `expTy` (an argument whose parameter
+has that type): `s` if the types are one sort, otherwise `(cast s)` (`castSyms`). Lean
+type-checks such a position up to unfolding (`x : MyInt` in `@Eq Int x 5`, `f x` for
+`f : Int → Int`, with `def MyInt := Int`), the translation identifies types only up to `normType`
+(`MyInt` is an abstract sort): without the conversion the script was ill-sorted. The conversion
+is uninterpreted, so the translation stays sound; the solver gets that it is injective,
+`back (cast s) = s` (and non-negative into `Nat`), for a ground `a`, and for a non-ground one that
+`cast` and `back` are inverse bijections (`∀ x, back (cast x) = x`, `∀ y, cast (back y) = y`,
+guarded for a `Nat` side). These are true in Lean, where both are the identity: their instances
+are `x = x`, and like the other `auxAsserts` they are not replayed. (Ground instances keep a
+ground problem ground: its `sat` answers stay counterexamples.) So
+`(x : MyInt) (h : @Eq Int x 5) : @Eq Int x 5` is proved. Types that cannot be translated: `s`
+unchanged.
+-/
+def castTo (s : SExpr) (a expTy : Expr) : TransM SExpr := do
+  let aTy := (← instantiateMVars (← inferType a)).cleanupAnnotations
+  let expTy := (← instantiateMVars expTy).cleanupAnnotations
+  if aTy == expTy || aTy.isProp || aTy.hasLooseBVars || expTy.hasLooseBVars then return s
+  if (← whnfR aTy).isSort then return s
+  let some sa ← (try some <$> transSort aTy catch _ => pure none) | return s
+  let some se ← (try some <$> transSort expTy catch _ => pure none) | return s
+  if sa == se then return s
+  let (c, b) ← castSyms aTy expTy sa se
+  let cs := SExpr.list [.atom c, s]
+  let aNat ← isNatType aTy
+  let eNat ← isNatType expTy
+  let mut axs : Array SExpr := #[]
+  if ← isGround a then
+    axs := axs.push (.list [.atom "=", .list [.atom b, cs], s])
+    if eNat then axs := axs.push (natGuard cs)
+  else
+    let x := SExpr.atom "x"
+    let roundTrip (f g : String) (srt : SExpr) (isNat : Bool) : SExpr :=
+      let fx := SExpr.list [.atom f, x]
+      .list [.atom "forall", .list [.list [x, srt]],
+        .list [.atom "!", mkImp (if isNat then [natGuard x] else [])
+          (.list [.atom "=", .list [.atom g, fx], x]), .atom ":pattern", .list [fx]]]
+    axs := #[roundTrip c b sa aNat, roundTrip b c se eNat]
+    if eNat then axs := axs.push (.list [.atom "forall", .list [.list [x, sa]], natGuard (.list [.atom c, x])])
+    if aNat then axs := axs.push (.list [.atom "forall", .list [.list [x, se]], natGuard (.list [.atom b, x])])
+  for ax in axs do
+    unless (← get).castAxioms.contains ax do
+      modify fun st => { st with castAxioms := st.castAxioms.insert ax, auxAsserts := st.auxAsserts.push ax }
+  return cs
+
+/-- The types of the parameters of `fn` for the arguments `args`, each instantiated with the
+earlier arguments (unfolding the type as Lean does to type-check the application). -/
+def paramTypes (fn : Expr) (args : Array Expr) : MetaM (Array Expr) := do
+  try
+    let mut ty ← inferType fn
+    let mut out := #[]
+    for a in args do
+      ty ← if ty.isForall then pure ty else whnf ty
+      let .forallE _ d b _ := ty | break
+      out := out.push d
+      ty := b.instantiate1 a
+    return out
+  catch _ => return #[]
+
+/-- The type of the `i`-th parameter of `fn` for the arguments `args` (`paramTypes`). -/
+def paramType? (fn : Expr) (args : Array Expr) (i : Nat) : MetaM (Option Expr) := do
+  return (← paramTypes fn (args.extract 0 (i + 1)))[i]?
+
 /-- `α`, `β`, `γ` (of `HAdd α β γ` etc.) are the same arithmetic type (`Int` or `Nat`). -/
 def homArith (α β γ : Expr) : MetaM Bool := do
   let α ← whnfR α
@@ -798,29 +1028,10 @@ def smtNumeral? : SExpr → Option Int
   | .list [.atom "-", .atom a] => a.toNat?.map fun n => -(n : Int)
   | _ => none
 
-/-- The key lambda `fun vs => c keyArgs… vs…` of an application `c args` over its value
-arguments (positions `valIdx`; their types must be closed). -/
-def mkValueKey (c : Name) (us : List Level) (args : Array Expr) (valIdx : Array Nat) :
-    MetaM Expr := do
-  let m := valIdx.size
-  let mut keyArgs : Array Expr := #[]
-  let mut j := 0
-  for h : i in [0:args.size] do
-    if valIdx.contains i then
-      keyArgs := keyArgs.push (mkBVar (m - 1 - j))
-      j := j + 1
-    else
-      keyArgs := keyArgs.push args[i]
-  let mut key := mkAppN (mkConst c us) keyArgs
-  let valTys ← valIdx.mapM fun i => do instantiateMVars (← inferType args[i]!)
-  for i in [0:m] do
-    let k := m - 1 - i
-    key := .lam `x valTys[k]! key .default
-  return key
-
 /-- The key lambda of an application `c args` abstracting the positions `abs` (values and
 proofs), with the binder types of `c`'s signature (they may depend on earlier binders: a proof
-of `i < xs.size` on `xs` and `i`). -/
+of `i < xs.size` on `xs` and `i`), and the other arguments up to reducible unfolding of their
+types (`normKeyArg`). -/
 partial def mkAbstractedKey (c : Name) (us : List Level) (args : Array Expr) (abs : Array Bool) :
     MetaM Expr := do
   let cinfo ← getConstInfo c
@@ -829,11 +1040,13 @@ where
   go (ty : Expr) (i : Nat) (fvars appArgs : Array Expr) : MetaM Expr := do
     if h : i < args.size then
       let ty ← if ty.isForall then pure ty else whnf ty
-      let .forallE n d b _ := ty | throwError "smt: unexpected type of `{c}`"
+      let .forallE n d b bi := ty | throwError "smt: unexpected type of `{c}`"
       if abs[i]! then
         withLocalDeclD n d.cleanupAnnotations fun x =>
           go (b.instantiate1 x) (i + 1) (fvars.push x) (appArgs.push x)
-      else go (b.instantiate1 args[i]) (i + 1) fvars (appArgs.push args[i])
+      else
+        let a ← normKeyArg args[i] bi.isInstImplicit
+        go (b.instantiate1 a) (i + 1) fvars (appArgs.push a)
     else mkLambdaFVars fvars (mkAppN (mkConst c us) appArgs)
 
 /-- `Int.fdiv a b` (rounding down): `0` for `b = 0`, otherwise `div a b` for `b > 0` and
@@ -974,18 +1187,36 @@ partial def transConstApp (trans : Expr → TransM SExpr) (e : Expr) (c : Name) 
         throwUnsupported e "implicit/type argument depends on a bound variable"
     else
       valIdx := valIdx.push i
+  -- a value that the type of a later value or of the result depends on (the `n` of
+  -- `f (n : Nat) (i : Fin n)`) is part of the key: the sorts of the symbol depend on it (`f 3 a`
+  -- and `f 4 b` were one symbol, declared with the sort of `Fin 3`: an ill-sorted script)
+  let deps := sortDeps cinfo.type args.size
+  if (valIdx.push args.size).any fun i => (deps.getD i #[]).any valIdx.contains then
+    for j in ← valSortDeps c us args valIdx do
+      unless ← isGround args[j]! do throwUnsupported e "dependent argument type"
+      valIdx := valIdx.filter (· != j)
   let m := valIdx.size
+  -- the sorts of the parameters (of the key's binders), not of the arguments: an argument of
+  -- another sort (`x : MyInt` for `g : Int → Int`, `def MyInt := Int`) is cast (`castTo`)
   let mut argSorts : Array SExpr := #[]
+  let mut paramTys : Array Expr := #[]
+  let pTys ← paramTypes (mkConst c us) args
   for i in valIdx do
     let aTy ← instantiateMVars (← inferType args[i]!)
-    unless ← isGround aTy do throwUnsupported e "dependent argument type"
-    argSorts := argSorts.push (← transSort aTy)
+    let pTy ← match pTys[i]? with
+      | some p => pure (← instantiateMVars p).cleanupAnnotations
+      | none => pure aTy
+    unless (← isGround aTy) && (← isGround pTy) do throwUnsupported e "dependent argument type"
+    argSorts := argSorts.push (← transSort pTy)
+    paramTys := paramTys.push pTy
   -- the key lambda: over the value arguments, and over the proof arguments (so that `a[i]'h`
-  -- is the same symbol for every proof `h`, also a quantified one)
-  let (key, proofMask) ← if proofIdx.isEmpty then pure (← mkValueKey c us args valIdx, #[]) else
-    let abs := (List.range args.size).toArray.map fun i => valIdx.contains i || proofIdx.contains i
-    let key ← mkAbstractedKey c us args abs
-    pure (key, ((List.range args.size).toArray.filter (abs[·]!)).map proofIdx.contains)
+  -- is the same symbol for every proof `h`, also a quantified one), with the binder types of
+  -- `c`'s signature, not of the arguments (`g a` and `g b` for `a : St` and `b : List Int`, with
+  -- `abbrev St := List Int`, are one symbol)
+  let abs := (List.range args.size).toArray.map fun i => valIdx.contains i || proofIdx.contains i
+  let key ← mkAbstractedKey c us args abs
+  let proofMask := if proofIdx.isEmpty then #[] else
+    ((List.range args.size).toArray.filter (abs[·]!)).map proofIdx.contains
   let retTy ← inferType e
   let fsym ← match (← get).funs[key]? with
     | some f => pure f
@@ -1005,7 +1236,8 @@ partial def transConstApp (trans : Expr → TransM SExpr) (e : Expr) (c : Name) 
             natGuard app]
         modify fun st => { st with auxAsserts := st.auxAsserts.push ax }
       pure f
-  let vals ← valIdx.toList.mapM fun i => trans args[i]!
+  let vals ← (valIdx.zip paramTys).toList.mapM fun (i, pTy) => do
+    castTo (← trans args[i]!) args[i]! pTy
   return SExpr.app fsym.name vals
 
 /-- Curried application of a function-sorted term. -/
@@ -1023,7 +1255,10 @@ partial def applyFrom (trans : Expr → TransM SExpr) (cur : SExpr) (f : Expr) (
     let s ← transSort fTy
     let some ap := (← get).applies[s.toString]? |
       throwUnsupported (mkAppN f args) "applied term does not have a function sort"
-    cur := .list [.atom ap, cur, ← trans a]
+    let a' ← match ← paramType? fe #[] 0 with
+      | some d => castTo (← trans a) a d
+      | none => trans a
+    cur := .list [.atom ap, cur, a']
     fe := mkApp fe a
   return cur
 
@@ -1038,7 +1273,12 @@ partial def datatypeApp? (trans : Expr → TransM SExpr) (e : Expr) (cinfo : Con
     if args.size != ci.numParams + ci.numFields then return none
     let .atom sn ← (try transSort (← inferType e) catch _ => pure (.atom "")) | return none
     let some f := (← get).ctorSyms[(sn, ci.name)]? | return none
-    let vals ← (args.extract ci.numParams args.size).toList.mapM trans
+    let vals ← (List.range ci.numFields).mapM fun j => do
+      let i := ci.numParams + j
+      let a ← trans args[i]!
+      match ← paramType? e.getAppFn args i with
+      | some p => castTo a args[i]! p
+      | none => pure a
     return some (SExpr.app f.name vals)
   | _ =>
     -- `I.ctorIdx x`
@@ -1046,19 +1286,25 @@ partial def datatypeApp? (trans : Expr → TransM SExpr) (e : Expr) (cinfo : Con
       if let some (.inductInfo iv) := (← getEnv).find? I then
         if args.size == iv.numParams + 1 then
           let x := args[iv.numParams]!
-          let .atom sn ← (try transSort (← inferType x) catch _ => pure (.atom "")) | return none
+          let ty ← match ← paramType? e.getAppFn args iv.numParams with
+            | some t => pure t | none => inferType x
+          let .atom sn ← (try transSort ty catch _ => pure (.atom "")) | return none
           let some idx := (← get).ctorIdxSyms[sn]? | return none
-          return some (.list [.atom idx, ← trans x])
+          return some (.list [.atom idx, ← castTo (← trans x) x ty])
     let some pinfo ← getProjectionFnInfo? cinfo.name | return none
     if pinfo.fromClass || args.size != pinfo.numParams + 1 then return none
-    selectorApp? trans args[pinfo.numParams]! pinfo.i
+    selectorApp? trans args[pinfo.numParams]! pinfo.i (← paramType? e.getAppFn args pinfo.numParams)
 
-/-- `x.i` for `x` of a structure type encoded as an SMT datatype: the selector. -/
-partial def selectorApp? (trans : Expr → TransM SExpr) (x : Expr) (i : Nat) :
-    TransM (Option SExpr) := do
-  let .atom sn ← (try transSort (← inferType x) catch _ => pure (.atom "")) | return none
+/-- `x.i` for `x` of a structure type encoded as an SMT datatype: the selector. With the type
+`expTy` of the projection's parameter, `x` is cast to it (`castTo`; `p : MyPt` for `Pt.a p`, with
+`def MyPt := Pt`). -/
+partial def selectorApp? (trans : Expr → TransM SExpr) (x : Expr) (i : Nat)
+    (expTy : Option Expr := none) : TransM (Option SExpr) := do
+  let ty ← match expTy with | some t => pure t | none => inferType x
+  let .atom sn ← (try transSort ty catch _ => pure (.atom "")) | return none
   let some sel := (← get).selSyms[(sn, i)]? | return none
-  return some (.list [.atom sel, ← trans x])
+  let x' ← match expTy with | some t => castTo (← trans x) x t | none => trans x
+  return some (.list [.atom sel, x'])
 
 /--
 The value binders of the type of a local function `f : A₁ → … → Aₙ → B` (reducible whnf at
@@ -1148,7 +1394,7 @@ partial def transFVarApp (trans : Expr → TransM SExpr) (f : Expr) (args : Arra
   if n == 0 then return none
   let k := min args.size n
   let sym ← fvarSym f doms rems k
-  let vals ← (args.extract 0 k).toList.mapM trans
+  let vals ← (List.range k).mapM fun i => do castTo (← trans args[i]!) args[i]! doms[i]!
   let head := SExpr.app sym.name vals
   if args.size == k then return some head
   return some (← applyFrom trans head (mkAppN f (args.extract 0 k)) (args.extract k args.size))
@@ -1261,17 +1507,47 @@ partial def theoryApp? (c : Name) (e : Expr) : TransM (Option SExpr) := do
     let args := e.getAppArgs
     if args.size == constArity cinfo.type then
       let bis := binderInfos cinfo.type
+      let fnTy ← inferType e.getAppFn
       let mut vals := #[]
+      let mut argSorts := #[]
       for h : i in [0:args.size] do
         let a := args[i]
         unless (bis.getD i .default).isExplicit do continue
         let aTy ← inferType a
         if (← isProp' aTy) || (← whnfR aTy).isSort then continue
+        let sa ← try some <$> transSort aTy catch _ => pure none
+        -- an argument whose type is translated as another sort than the parameter's (a lambda
+        -- `fun x => x : Int → Int`, a function sort, for `m : Mem`, an SMT array): not the
+        -- template's (an ill-sorted script), the default translation (uninterpreted)
+        let pTy := (← instantiateForall fnTy (args.extract 0 i)).bindingDomain!
+        if aTy != pTy then
+          if let some sp ← (try some <$> transSort pTy catch _ => pure none) then
+            if sa.any (· != sp) then
+              trace[smgmt] "smt_op `{c}`: argument {a} is not of the parameter's sort {sp}, \
+                {e} is uninterpreted"
+              return none
         vals := vals.push (← trans a)
-      let sort ← if tmpl.contains '$' then some <$> transSort (← inferType e) else pure none
+        argSorts := argSorts.push sa
+      let eSort ← try some <$> transSort (← inferType e) catch _ => pure none
+      let sort := if tmpl.contains '$' then eSort else none
+      -- the template must be well-sorted on these arguments and of the application's sort, as far
+      -- as `Smgmt.SortCheck` knows its symbols: an `smt_op "select"` on a function with more value
+      -- parameters (`(select m a b)`), or whose application is of a function sort (over-applied,
+      -- `rd m a b` with `rd m a : Int → Int`: `(select m a)` under an applicator) gave a solver
+      -- error. Such an application is not the template's: the default translation (uninterpreted)
+      let fallback (why : String) : TransM (Option SExpr) := do
+        trace[smgmt] "smt_op `{c}`: the template `{tmpl}` does not fit {e} ({why}), it is \
+          uninterpreted"
+        return none
+      match templateSort tmpl argSorts sort with
+      | .error err => return ← fallback err
+      | .ok (some s) =>
+        if let some r := eSort then
+          if s != r then return ← fallback s!"the template is of sort {s}, the application of {r}"
+      | .ok none => pure ()
       match instTemplate tmpl vals sort with
       | .ok s => return some s
-      | .error err => throwError "smt: template of `{c}`: {err}"
+      | .error err => return ← fallback err
   for eqn in ts.inlineEqns.getD c #[] do
     let lem ← mkConstWithFreshMVarLevels eqn
     let (_, _, body) ← forallMetaTelescopeReducing (← inferType lem)
@@ -1338,6 +1614,18 @@ partial def enumInstance (e : Expr) (r : SExpr) : TransM Unit := do
     addFact (← mkLambdaFVars xs (mkApp pf e))
   catch ex => trace[smgmt] "no exhaustiveness instance at {e}: {ex.toMessageData}"
 
+/-- `trans` for the theory handlers of the application `e`: a direct argument of `e` is cast to
+the sort of its parameter (`castTo`; `x : MyInt` in `@Eq Int x 5`, `x + 1` at `Int`), any other
+term is translated as it is. -/
+partial def transArgOf (e : Expr) (a : Expr) : TransM SExpr := do
+  let r ← trans a
+  if !e.isApp then return r
+  let args := e.getAppArgs
+  let some i := args.findIdx? (· == a) | return r
+  if (← inferType a).isProp then return r
+  let some p ← paramType? e.getAppFn args i | return r
+  castTo r a p
+
 /-- The main translation function. -/
 partial def trans (e : Expr) : TransM SExpr := do
   let e ← instantiateMVars e
@@ -1363,13 +1651,13 @@ partial def transCore (e : Expr) : TransM SExpr := do
   -- theory handlers: user extensions first, then declarative interpretations, then builtins
   let head := e.getAppFn.constName?
   for h in ← getSmtHandlers head do
-    if let some s ← h { trans, transSort } e then return s
+    if let some s ← h { trans := transArgOf e, transSort } e then return s
   for h in ← getTermHandlers do
-    if let some s ← h trans e then return s
+    if let some s ← h (transArgOf e) e then return s
   if let some c := head then
     if let some s ← theoryApp? c e then return s
     if let some s ← foreignApp? c e then return s
-  if let some s ← builtinHandler trans e then return s
+  if let some s ← builtinHandler (transArgOf e) e then return s
   match e with
   | .lit (.natVal n) => return SExpr.num n
   -- `let` (e.g. from list literals of > 32 elements): zeta-reduce
@@ -1608,11 +1896,13 @@ partial def builtinHandler : TermHandler := fun trans e => do
     return some (← trans a)
   | (``ite, #[_, c, _, a, b]) =>
     return some (.list [.atom "ite", ← trans c, ← trans a, ← trans b])
-  | (``dite, #[_, c, _, .lam n₁ t₁ a _, .lam n₂ t₂ b _]) =>
+  | (``dite, #[α, c, _, .lam n₁ t₁ a _, .lam n₂ t₂ b _]) =>
     -- a branch may use its hypothesis only in proof positions (erased): `if h : i < n then a[i]'h`
+    -- (and its value is at `α`: cast, see `castTo`)
     let branch (n : Name) (t body : Expr) : TransM SExpr := do
-      if body.hasLooseBVars then withBoundProof n t fun h => trans (body.instantiate1 h)
-      else trans body
+      let tr (x : Expr) : TransM SExpr := do castTo (← trans x) x α
+      if body.hasLooseBVars then withBoundProof n t fun h => tr (body.instantiate1 h)
+      else tr body
     let a' ← branch n₁ t₁ a
     let b' ← branch n₂ t₂ b
     return some (.list [.atom "ite", ← trans c, a', b'])

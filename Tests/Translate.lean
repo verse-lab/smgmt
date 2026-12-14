@@ -94,6 +94,54 @@ example (n : Nat) (h : mk2 n = .con1 5) : (mk2 n).ctorIdx = 0 := by smt
 set_option smt.datatypes "smt" in
 example (a b : Int) (h : Tree.node .leaf a .leaf = Tree.node .leaf b .leaf) : a = b := by smt
 
+-- regression: `Nat` fields of SMT-LIB datatypes. Their guard `∀ x, is-c x → sel x ≥ 0` is false
+-- over the SMT datatype (it has `(c (- 1))`): every such problem was `unsat` ("the solver proved
+-- the goal (unsat core: []), but reconstruction failed" on these false goals). The guards are
+-- now on the problem's terms.
+structure NatBox where
+  n : Nat
+inductive NatOr | a (k : Nat) | b
+
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  p := { n := 0 }
+-/
+#guard_msgs in
+set_option smt.portfolio false in
+set_option smt.datatypes "smt" in
+example (p : NatBox) : p.n = 5 := by smt
+
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  t := NatOr.a 0
+-/
+#guard_msgs in
+set_option smt.portfolio false in
+set_option smt.datatypes "smt" in
+example (t : NatOr) : t = .b := by smt
+
+set_option smt.datatypes "smt" in
+example (p : NatBox) : p.n + 1 > 0 := by smt
+set_option smt.datatypes "smt" in
+example (t : NatOr) (k : Nat) (_ : t = .a k) : k + 1 > 0 := by smt
+set_option smt.datatypes "smt" in
+example (f : Int → NatBox) : (f 3).n ≥ 0 := by smt
+
+-- regression: nor for all arguments of a function, `∀ x0 x1, is-some (getD x0 x1) → val … ≥ 0`
+-- (with the library's `Option (Option Nat)`): `x1` ranges over `(some (- 1))` too, and
+-- `Option.getD_none` (`∀ a, none.getD a = a`) made the problem `unsat` (z3: "the solver proved
+-- the goal (unsat core: [L7_Option.getD_none])" on this false goal)
+/--
+error: smt: solver returned `unknown`
+-/
+#guard_msgs in
+set_option smt.portfolio false in
+set_option smt.solver "z3" in
+set_option smt.timeout 1 in
+set_option smt.datatypes "smt" in
+set_option smt.datatypesLibrary true in
+example (o : Option Nat) : o.getD 0 = 0 := by smt
+
 /-! ## `∣` -/
 
 example (a : Int) (h₁ : 2 ∣ a) (h₂ : 2 ∣ 2*a+1-a) : False := by smt
@@ -203,6 +251,135 @@ def TState.erase : TState → TVar → TState
 example (σ : TState) (x : TVar) (v : Int) (h : ∀ τ : TState, TState.erase τ x = τ) :
     (if v = 0 then (x, v) :: TState.erase σ x else TState.erase σ x) =
       (if v = 0 then (x, v) :: σ else σ) := by smt
+
+/-! ## Function types behind a `def` are function sorts (`defFunType?`)
+
+`def TIntFn := Int → Int` (not reducible) was an abstract sort without an applicator, so `f 1`
+for `f : TIntFn` (which Lean type-checks by unfolding the `def`) failed with "applied term does
+not have a function sort". Now its sort is the one of `Int → Int`, also in type arguments
+(`Option TIntFn`) and behind a `def` of the `def`. A `def` of another type stays an abstract sort
+(`def TMyInt := Int`: Lean does not unfold it by itself either). -/
+
+def TIntFn := Int → Int
+def TIntFn2 := TIntFn
+def TNatFn := Int → Nat
+structure TMem where
+  base : Int
+def TMem.rd (m : TMem) (i : Int) : TIntFn := fun j => m.base + i + j
+
+example (f : TIntFn) (h : f 1 = 2) : f 1 = 2 := by smt
+example (f : TIntFn2) (h : f 1 = 2) : f 1 + 1 = 3 := by smt
+example (m : TMem) (h : TMem.rd m 1 2 = 5) : TMem.rd m 1 2 > 0 := by smt
+example (f : TIntFn) (h : ∀ x, f x > x) : f 3 > 3 := by smt
+example (P : TIntFn → Prop) (h : ∀ f : Int → Int, P f) (g : TIntFn) : P g := by smt
+example (P : (Int → Int) → Prop) (h : ∀ f : TIntFn, P f) (g : Int → Int) : P g := by smt
+example (g : Int → TIntFn) (h : ∀ x y, g x y = x + y) : g 1 2 = 3 := by smt
+example (f : TIntFn) (k : Int → Int) (h : f = k) : f 1 = k 1 := by smt
+example (o : Option TIntFn) (o' : Option (Int → Int)) (h : o = o') : o' = o := by smt
+example (f : TNatFn) : f 3 ≥ 0 := by smt
+
+def TMyInt := Int
+example (x y : TMyInt) (f : TMyInt → Int) (h : x = y) : f x = f y := by smt
+
+/-! A function symbol's key lambda has the binder types of the constant's signature, not those
+of the arguments: `tkg a` (`a : TState`) and `tkg b` (`b : List (TVar × Int)`), or `tkc f`
+(`f : TIntFn`) and `tkc k` (`k : Int → Int`), were two symbols (`unknown`, or a model that is
+not a counterexample in Lean). -/
+
+opaque tkg : List (TVar × Int) → Int
+opaque tkc : (Int → Int) → Int
+example (a : TState) (b : List (TVar × Int)) (h : a = b) : tkg a = tkg b := by smt
+example (f : TIntFn) (k : Int → Int) (h : f = k) : tkc f = tkc k := by smt
+
+/-! Its type arguments (also those in instance arguments) are taken up to reducible unfolding
+(`normKeyArg`): `@tkp TState a` and `@tkp (List (TVar × Int)) b`, or `a ++ b` at `TState` and
+at `List (TVar × Int)`, were two symbols (`unknown`), and the occurrences at both types gave two
+instances of a polymorphic lemma (`Mono.collectOccs`). A `def` (`TIntFn`) is not unfolded:
+`grind` does not identify `@tkp TIntFn f` with `@tkp (Int → Int) f` in the replay. -/
+
+opaque tkp {α : Type} : α → Int
+def tkl {α : Type} (l : List α) : Int := l.length
+theorem tkl_cons {α : Type} (a : α) (l : List α) : tkl (a :: l) = tkl l + 1 := by
+  simp [tkl]
+example (a : TState) (b : List (TVar × Int)) (h : a = b) :
+    @tkp TState a = @tkp (List (TVar × Int)) b := by smt
+example (a : TState) (h : @tkp TState a = 1) : @tkp (List (TVar × Int)) a = 1 := by smt
+example (xs : List TState) (ys : List (List (TVar × Int))) (h : xs = ys) :
+    @tkp (List TState) xs = @tkp (List (List (TVar × Int))) ys := by smt
+example (a b : TState) (c : List (TVar × Int)) (h : a ++ b = c) :
+    @HAppend.hAppend (List (TVar × Int)) (List (TVar × Int)) (List (TVar × Int)) _ a b = c := by
+  smt
+example (x : TState) (xs : List TState) (h : tkl xs = 2) :
+    @tkl (List (TVar × Int)) (x :: xs) = 3 := by smt [tkl_cons]
+-- one instance of `tkl_cons` for the occurrences at `TState` and at `List (TVar × Int)` (there
+-- were two, the same SMT assertion twice)
+def tkOccs : Int := @tkl TState [] + @tkl (List (TVar × Int)) []
+open Lean Meta Smgmt in
+#eval show MetaM Unit from do
+  let occs ← occsOf (← getConstInfo ``tkOccs).value!
+  let insts ← monomorphise (← mkConstWithFreshMVarLevels ``tkl_cons) occs
+  unless insts.size == 1 do throwError "{insts.size} instances: {insts.map (·.2)}"
+
+-- the solver's function value for `f : TIntFn` maps back and is checked by the kernel
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  f := fun x => if x = 1 then 2 else 0
+-/
+#guard_msgs in
+set_option smt.solver "cvc5" in
+set_option smt.portfolio false in
+example (f : TIntFn) (h : f 1 = 2) : f 2 = 2 := by smt
+
+/-! ## A term of a `def` type where Lean expects the unfolded type (`castTo`)
+
+`def TMyInt := Int` stays an abstract sort, but Lean type-checks `x : TMyInt` at `Int` by
+unfolding the `def`: in `@Eq Int x 5`, `x + 1` at `Int`, `f x` for `f : Int → Int`, an `if` at
+`Int`, a projection `TPt.a p` for `p : TMyPt`. The script was ill-sorted (`(= x 5)` with `x` of
+sort `TMyInt`; the solver rejected it). Such an argument is now converted to the parameter's
+sort by an uninterpreted function (the identity in Lean, with its inverse). -/
+
+opaque tcg : Int → Int
+structure TPt where
+  a : Int
+  b : Int
+def TMyPt := TPt
+def TMyNat := Nat
+
+example (x : TMyInt) (h : @Eq Int x 5) : @Eq Int x 5 := by smt
+example (x : TMyInt) (h : @Eq Int x 5) : @HAdd.hAdd Int Int Int _ x 1 = 6 := by smt
+example (x : TMyInt) (f : Int → Int) (h : f x = 5) : f x = 5 := by smt
+example (x : TMyInt) (y : Int) (h : @Eq Int x y) : tcg x = tcg y := by smt
+example (x z : TMyInt) (h : @Eq Int x z) : @Eq TMyInt x z := by smt
+example (c : Bool) (x : TMyInt) (h : @Eq Int x 3) : @ite Int (c = true) _ x 3 = 3 := by smt
+example (c : Prop) [Decidable c] (x : TMyInt) (h : @Eq Int x 3) :
+    @dite Int c _ (fun _ => x) (fun _ => 3) = 3 := by smt
+example (h : ∀ x : Int, tcg x = 0) (y : TMyInt) : tcg y = 0 := by smt
+example (h : ∀ x : TMyInt, tcg x = 0) (y : Int) : tcg y = 0 := by smt
+example (f : TMyInt → Int) (y : Int) (h : ∀ x, f x = 1) : f y = 1 := by smt
+example (n : TMyNat) : @HAdd.hAdd Nat Nat Nat _ n 1 > 0 := by smt
+example (p : TMyPt) (q : TPt) (h : @Eq TPt p q) : q.a = TPt.a p := by smt
+
+-- unprovable: a clean answer (the value of `x : TMyInt` is an element of its abstract sort)
+/--
+error: smt: the solver found a counterexample, not checked: value of an abstract type `TMyInt`
+  x := t₀
+  (t₀: an element of `TMyInt`)
+-/
+#guard_msgs in
+set_option smt.solver "cvc5" in
+set_option smt.portfolio false in
+example (x : TMyInt) (h : @Eq Int x 5) : @Eq Int x 6 := by smt
+
+/-! ## Sorts that depend on a value argument (`sortDeps`)
+
+A value argument that the type of a later value argument or of the result depends on is part of
+the key: `tfd 3 a` and `tfd 4 b` (`tfd : (n : Nat) → Fin n → Int`), or `tfr 3` and `tfr 4`, were
+one symbol, declared with the sorts of the first application (`Fin 3`): an ill-sorted script. -/
+
+opaque tfd : (n : Nat) → Fin n → Int
+opaque tfr : (n : Nat) → Fin (n + 1)
+example (a : Fin 3) (b : Fin 4) (h : tfd 3 a = tfd 4 b) : tfd 4 b = tfd 3 a := by smt
+example (h : (tfr 3).val = (tfr 4).val) : (tfr 4).val = (tfr 3).val := by smt
 
 /-! ## Lifted lambdas vs. uninterpreted functions (`TransState.lamFuns`)
 

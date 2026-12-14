@@ -6,6 +6,7 @@ public meta import Smgmt.Mono
 public meta import Smgmt.Solver
 public meta import Smgmt.Reconstruct
 public meta import Smgmt.Budget
+public meta import Smgmt.Counterexample
 public meta import Smgmt.Normalize
 public meta import Smgmt.Trust
 public meta import Smgmt.Instances
@@ -212,9 +213,19 @@ register_option smt.autoProof : Bool := {
 }
 
 register_option smt.proofMaxSteps : Nat := {
-  defValue := 3000
+  defValue := 8000
   descr := "replay of a cvc5 proof: fail fast on certificates with more steps than this (0: no \
-    limit); with `smt.reconstruction auto`, the instances are replayed instead"
+    limit); with `smt.reconstruction auto`, the instances are replayed instead. (The replay is \
+    linear in the certificate; the kernel's check of arithmetic certificates over deep sums is \
+    not: scaling's `scale_chain_128`, 7 074 steps, 15 s; `scale_unroll_256`, 9 595 steps, 73 s.)"
+}
+
+register_option smt.autoProofMaxSteps : Nat := {
+  defValue := 3000
+  descr := "`smt.reconstruction auto`: a certificate of more steps than this (counted before it \
+    is read) is replayed only if the instance route, with the whole budget, fails on the same \
+    answer: certificates of 3 000–8 000 steps take 1–15 s to replay and check, the instances \
+    0.2–4 s (scaling; SMT-LIB's `DutchFlag`, 4 330 steps: 1.9 s vs 2.9 s). 0: no such limit"
 }
 
 register_option smt.proofAuxSteps : Bool := {
@@ -355,6 +366,10 @@ def buildProblem (goalTy : Expr) (facts : Array Fact) (userGiven : Fact → Bool
       if new.isEmpty then break
       for p in new do
         facts := facts.push { proof := p, type := ← instantiateMVars (← inferType p), origin := .term p }
+  -- the `Nat` fields of SMT-LIB datatypes, on the problem's terms
+  let st ← get
+  for g in natFieldGuards st.decls (asserts ++ st.auxAsserts) st.dtNatSels do
+    modify fun st => { st with auxAsserts := st.auxAsserts.push g }
   return (named, asserts)
 
 /-- Does the problem contain quantifiers? -/
@@ -383,14 +398,23 @@ def problemLogic (st : TransState) (asserts : Array SExpr) (solver : Solver := .
   else if all.any (·.anyAtom fun a => a == "mod" || a == "div") then "QF_UFLIA"
   else "QF_UFNIA"
 
-def renderScript (st : TransState) (asserts : Array SExpr) (solver : Solver := .cvc5) : String :=
-  let header := [
+/-- The SMT-LIB script of the problem. With `models := some terms`: the model query of a
+counterexample (`Smgmt/Counterexample.lean`), which asks for the values of `terms` and the model
+instead of the unsat core. -/
+def renderScript (st : TransState) (asserts : Array SExpr) (solver : Solver := .cvc5)
+    (models : Option (Array SExpr) := none) : String :=
+  let header := (if models.isSome then ["(set-option :produce-models true)"] else []) ++ [
     "(set-option :produce-unsat-cores true)",
     s!"(set-logic {problemLogic st asserts solver})"]
   let body := st.decls.toList.map toString ++
     st.auxAsserts.toList.map (fun a => s!"(assert {a})") ++
     asserts.toList.map toString
-  "\n".intercalate (header ++ body ++ ["(check-sat)", "(get-unsat-core)", ""])
+  let tail := match models with
+    | none => ["(check-sat)", "(get-unsat-core)", ""]
+    | some ts => ["(check-sat)"] ++
+        (if ts.isEmpty then [] else [s!"(get-value ({" ".intercalate (ts.toList.map toString)}))"]) ++
+        ["(get-model)", ""]
+  "\n".intercalate (header ++ body ++ tail)
 
 /-- Recursion depth for internal reconstruction steps. The replayed problems can be large and
 deeply nested (e.g. long implication chains from verification conditions), and the solver has
@@ -1329,6 +1353,29 @@ structure AttemptFailure where
   deferred : Bool := false
   /-- time (ms) of the solver's answer of a deferred replay -/
   solvedMs : Nat := 0
+  /-- the counterexample of a final `sat` (`smt.counterexample`; also in `err`) -/
+  cex : Option MessageData := none
+
+/-- The problem of the last `sat` answer of an attempt (`evalSmtMain`), for its counterexample. -/
+structure SatProblem where
+  st : TransState
+  asserts : Array SExpr
+  /-- the configuration that answered: solver and options -/
+  solver : Solver
+  userArgs : Array String
+  quantified : Bool
+  solvedMs : Nat
+  /-- the answer is the attempt's final one (the full problem's) -/
+  final : Bool
+  /-- the answer: `sat` or `unknown` -/
+  status : String
+  /-- the problem's goal and facts (`buildProblem`), for an encoding with SMT-LIB datatypes
+  (`counterexample`) -/
+  goalTy : Expr
+  facts : Array Fact
+  userGiven : Fact → Bool
+  replayRules : Array Name
+  replayTactics : Array String
 
 /-- A replay failure that does not depend on the certificate (`Budget.proofDeadRef`): a hypothesis
 without a bridge, a symbol, operator or sort without a reading, an encoding axiom without a proof,
@@ -1406,6 +1453,8 @@ def evalSmtMain (only : Bool) (args : Array Term) (solver : Solver) (g : MVarId)
   -- size of the previous phase's problem, unless the solver timed out on it
   let mut prevFacts : Option Nat := none
   let mut fail : AttemptFailure := {}
+  -- the problem of the last `sat` answer (its counterexample, after the phases)
+  let mut lastSat : Option SatProblem := none
   -- set when a phase's problem is already the full one
   let mut fullDone := false
   for (r, strict, tl0) in phases do
@@ -1434,7 +1483,10 @@ def evalSmtMain (only : Bool) (args : Array Term) (solver : Solver) (g : MVarId)
     -- polymorphic local facts are not supported: monomorphise trivially (they are fixed)
     let facts := hyps ++ userFacts ++ forcedLemmas ++ lemmas ++ thyFacts
     -- the same problem again (or a smaller one) can't do better, except with more time
-    if prevFacts.any (facts.size ≤ ·) then continue
+    -- (a `sat` answer to it is then the final one)
+    if prevFacts.any (facts.size ≤ ·) then
+      lastSat := lastSat.map ({ · with final := true })
+      continue
     -- the cheap problem is the full one (no lemma is selected, and none shares a constant with
     -- the problem, so none would be in later rounds either, as in Veil's VCs): solved once, with
     -- the full time limit (instead of a second time after a timeout of the cheap attempt).
@@ -1561,6 +1613,12 @@ def evalSmtMain (only : Bool) (args : Array Term) (solver : Solver) (g : MVarId)
       else if winner == s!"without {fmf} and {eii}" then dfltArgs else userArgs
     if res.timedOut && cut && !res.reused then bud.markExhausted
     prevFacts := if res.timedOut then none else some facts.size
+    lastSat := if res.status == "sat" || res.status == "unknown" then
+        some { st, asserts, solver := if fromZ3 then .z3 else solver,
+               userArgs := if fromZ3 && solver != .z3 then #[] else userArgs, quantified, solvedMs,
+               final := !strict || fullDone, status := res.status, goalTy, facts, userGiven,
+               replayRules, replayTactics }
+      else none
     unless res.status == "unsat" do
       -- (an earlier phase's `unsat` is kept as the reason of the failure)
       unless fail.proved do
@@ -1605,22 +1663,40 @@ def evalSmtMain (only : Bool) (args : Array Term) (solver : Solver) (g : MVarId)
         -- cvc5's, Veil's PaxosFirstOrder `decide_coherence`. A protocol benchmark: certificates of
         -- 1 000–1 400 steps, 0.5 s to replay; the whole-goal attempt 0.1 s.)
         let ws := smt.autoWholeFirstSteps.get opts
-        if (← IO.getEnv "SMT_PROOF_DEBUG").isSome then Smgmt.Proof.dbgLog s!"certificate steps {(out.splitOn "(step ").length - 1}"
+        -- (the steps the replay would process, by a scan of the certificate's lines: a
+        -- certificate above `smt.proofMaxSteps` is rejected before it is read, and `auto` goes
+        -- to the instance route at once, without its capped whole-goal attempt first: scaling's
+        -- `scale_unroll_256`, 9 581 steps, read and rejected after that attempt, out of budget)
+        let nSteps := Proof.certificateSteps out
+        let maxSteps := smt.proofMaxSteps.get opts
+        if (← IO.getEnv "SMT_PROOF_DEBUG").isSome then Smgmt.Proof.dbgLog s!"certificate steps {nSteps}"
+        -- (`auto`, a large certificate: the instance route first, with the whole budget; the
+        -- certificate only if that fails, `evalSmtCore`)
+        let am := smt.autoProofMaxSteps.get opts
+        if smt.autoProof.get opts && !smt.autoProofForce.get opts && !fromZ3 && am > 0 &&
+            nSteps > am && (maxSteps == 0 || nSteps ≤ maxSteps) then
+          trace[smgmt] "auto: a certificate of {nSteps} steps (`smt.autoProofMaxSteps` {am}): the instance route first"
+          bud.deferredRef.set true
+          throwError "smt: auto: the instance route first on a certificate of {nSteps} steps"
         if smt.autoProof.get opts && !smt.autoProofForce.get opts && smt.autoWholeFirst.get opts > 0 &&
-            smt.pipeline.get opts == "whole" && !fromZ3 && (ws == 0 || (out.splitOn "(step ").length > ws + 1) then
+            smt.pipeline.get opts == "whole" && !fromZ3 && (ws == 0 || nSteps > ws) &&
+            (maxSteps == 0 || nSteps ≤ maxSteps) then
           bud.wholeFirstRef.set true
           throwError "smt: auto: the instance route's whole goal first"
         -- (`auto` runs this as `proof` with the replay steps ending at half of the budget)
         let now ← IO.monoMsNow
         let dl := now + ((← bud.replayLimit 0).map (·.1)).getD 0
-        let r ← profiled plog s!"{pfx}proof replay" <| withIsolatedHeartbeats <|
-          withTheReader Core.Context (fun c => { c with maxHeartbeats := 0 }) <|
-          Proof.reconstructFromProof g st asserts facts out dl
-            (stepMs := smt.proofStepTimeout.get opts) (fallbackOn := smt.proofFallback.get opts)
-            (auxSteps := smt.proofAuxSteps.get opts) (maxSteps := smt.proofMaxSteps.get opts)
+        let r ← if maxSteps > 0 && nSteps > maxSteps then
+            pure (Except.error m!"smt proof: the certificate has {nSteps} steps (`smt.proofMaxSteps` {maxSteps})")
+          else
+            profiled plog s!"{pfx}proof replay" <| withIsolatedHeartbeats <|
+              withTheReader Core.Context (fun c => { c with maxHeartbeats := 0 }) <|
+              Proof.reconstructFromProof g st asserts facts out dl
+                (stepMs := smt.proofStepTimeout.get opts) (fallbackOn := smt.proofFallback.get opts)
+                (auxSteps := smt.proofAuxSteps.get opts) (maxSteps := maxSteps)
         match r with
         | .ok (pf, stats) =>
-          trace[smgmt] "proof replayed: {stats.steps} steps, {stats.fallbacks} by fallback tactics"
+          trace[smgmt] "proof replayed: {stats.steps} steps, {stats.fallbacks} by fallback tactics, {stats.scopeScanned} locals scanned by the scopes"
           let fb := stats.byRule.filter (·.2.2 > 0) |>.map fun (r, _, f) => s!"{r}×{f}"
           trace[smgmt] "fallbacks: {", ".intercalate fb.toList}; ms: {stats.times}"
           trace[smgmt.proof] "rules: {stats.byRule.map fun (r, n, f) => s!"{r} {n}/{f}"}"
@@ -1828,7 +1904,128 @@ def evalSmtMain (only : Bool) (args : Array Term) (solver : Solver) (g : MVarId)
           | some false => pure ()
           | none => return some { err := errProved, proved := true, status := "unsat", core := res.core, deferred := true, solvedMs }
     fail := { err := errProved, proved := true, status := "unsat", core := res.core }
+  -- the solver's final answer is `sat`: its model, a counterexample (`smt.counterexample`)
+  if let some sp := lastSat then
+    if sp.final && sp.status == "sat" && fail.status == "sat" && !fail.proved &&
+        smt.counterexample.get opts then
+      let msg ← profiled plog "counterexample" <| counterexample sp
+      fail := { fail with err := msg, cex := some msg }
+    -- `unknown`: a candidate model, searched for only if the call fails with this message
+    -- (`evalSmtCore`), shown only if its check confirms it (`smt.counterexampleUnknownTimeout`)
+    if sp.final && sp.status == "unknown" && fail.status == "unknown" && !fail.proved &&
+        smt.counterexample.get opts && smt.counterexampleUnknownTimeout.get opts > 0 then
+      let target ← instantiateMVars (← g.getType)
+      bud.unknownRef.set (some (← fail.err.toString,
+        unknownCandidate sp (← getLCtx) (← getLocalInstances) target))
   return some fail
+where
+  /-- A counterexample for the goal (local context `lctx`, target `target`) of the problem of
+  `sp`, whose answer was `unknown`: candidate models of the same problem (cvc5 with
+  `--finite-model-find`, z3), and of the problem with SMT-LIB datatypes if it has abstract
+  inductive types (`datatypesModel`), each solver call an equal share of what is left of
+  `smt.counterexampleUnknownTimeout`; a candidate's check gets `smt.counterexampleTimeout`
+  (what is left of it). The message only of a confirmed one. -/
+  unknownCandidate (sp : SatProblem) (lctx : LocalContext) (insts : LocalInstances)
+      (target : Expr) : MetaM (Option MessageData) := do
+    let opts ← getOptions
+    let t0 ← IO.monoMsNow
+    let solverEnd := t0 + smt.counterexampleUnknownTimeout.get opts
+    let checkEnd := solverEnd + smt.counterexampleTimeout.get opts
+    let g := (← mkFreshExprMVarAt lctx insts target).mvarId!
+    let fmf := "--finite-model-find"
+    -- (problem, solver, its options)
+    let mut cands : Array (TransState × Array SExpr × Solver × Array String) := #[]
+    if ← Cex.hasAbstractInductive sp.st then
+      let opts' := smt.datatypesLibrary.set (smt.datatypes.set opts "smt") true
+      let dt? ← tryCatchRuntimeEx (withOptions (fun _ => opts') do
+          let ((_, asserts), st) ← (buildProblem sp.goalTy sp.facts sp.userGiven).run
+            { replayRules := sp.replayRules, replayTactics := sp.replayTactics }
+          pure (some (st, asserts)))
+        fun ex => do if ex.isInterrupt then throw ex else pure none
+      if let some (st, asserts) := dt? then
+        cands := cands.push (st, asserts, .z3, #[]) |>.push (st, asserts, .cvc5, #[fmf])
+    unless sp.solver == .cvc5 && sp.userArgs.contains fmf do
+      cands := cands.push (sp.st, sp.asserts, .cvc5, #[fmf])
+    cands := cands.push (sp.st, sp.asserts, .z3, #[])
+    let mut left := cands.size
+    for (st, asserts, solver, user) in cands do
+      let now ← IO.monoMsNow
+      left := left - 1
+      if now + 100 ≥ solverEnd then break
+      let limitMs := (solverEnd - now) / (left + 1)
+      let quantified := isQuantified st asserts
+      let run (script : String) : MetaM SolverResult := do
+        try runSolverM solver limitMs script quantified (user := user)
+        catch ex =>
+          if ex.isInterrupt || ex.isRuntime then throw ex
+          pure { status := "error", raw := ← ex.toMessageData.toString }
+      let r ← tryCatchRuntimeEx (do
+          let now ← IO.monoMsNow
+          let checkMs := min (smt.counterexampleTimeout.get opts) (checkEnd - min checkEnd (now + limitMs))
+          withOptions (smt.counterexampleTimeout.set · checkMs) <|
+            counterexampleMessage g st (fun ts => renderScript st asserts solver (some ts)) run
+              (accept := fun s => s == "sat" || s == "unknown"))
+        fun ex => do if ex.isInterrupt then throw ex else pure (none, m!"")
+      match r with
+      | (some (.confirmed _), msg) =>
+        trace[smgmt.counterexample] "`unknown`: a candidate model of {repr solver} {user} is a counterexample"
+        return some msg
+      | (v, msg) =>
+        trace[smgmt.counterexample] "`unknown`: no counterexample from {repr solver} {user}: {if v.isNone then msg else m!"not confirmed"}"
+    return none
+  /-- The counterexample message for the `sat` problem `sp` of goal `g` (cached per call: `auto`
+  comes back to the same problem). The model query gets a few times the time of the answer
+  (at most `smt.timeout`); it and the check (`smt.counterexampleTimeout`) are not limited by
+  the budget: they come after the final answer. -/
+  counterexample (sp : SatProblem) : TacticM MessageData := do
+    let opts ← getOptions
+    let key := renderScript sp.st sp.asserts sp.solver
+    if let some m := (← bud.cexCache.get)[key]? then return m
+    let limitMs := min (smt.timeout.get opts * 1000) (max 1000 (3 * sp.solvedMs + 500))
+    let run (quantified : Bool) (script : String) : MetaM SolverResult := do
+      try runSolverM sp.solver limitMs script quantified (user := sp.userArgs)
+      catch ex =>
+        if ex.isInterrupt || ex.isRuntime then throw ex
+        pure { status := "error", raw := ← ex.toMessageData.toString }
+    -- (any failure, also a runtime exception, costs the counterexample, not the `sat` message;
+    -- an interrupt is the elaboration's cancellation)
+    let (v, msg) ← tryCatchRuntimeEx
+      (counterexampleMessage g sp.st (fun ts => renderScript sp.st sp.asserts sp.solver (some ts))
+        (run sp.quantified))
+      fun ex => do
+        if ex.isInterrupt then throw ex
+        pure (none, m!"smt: solver returned `sat` (the goal may be false, or more lemmas are \
+          needed); no counterexample: {ex.toMessageData}")
+    -- values of abstract sorts of inductive types (`List Int`; a user inductive in the `axioms`
+    -- encoding): the model of the same problem with SMT-LIB datatypes (constructor terms), if
+    -- its check decides; otherwise the first message
+    let msg ← if !(v matches some (.unchecked _)) then pure msg else do
+      match ← datatypesModel sp run with
+      | some (some (.confirmed _), m) => pure m
+      | some (some (.refuted _), m) => pure m
+      | _ => pure msg
+    bud.cexCache.modify (·.insert key msg)
+    return msg
+  /-- The counterexample of the problem of `sp` encoded with SMT-LIB datatypes (`smt.datatypes
+  "smt"`, `smt.datatypesLibrary`): `none` if the encoding is the same or cannot be built. -/
+  datatypesModel (sp : SatProblem) (run : Bool → String → MetaM SolverResult) :
+      TacticM (Option (Option Cex.Verdict × MessageData)) := do
+    let opts ← getOptions
+    if smt.datatypes.get opts == "smt" && smt.datatypesLibrary.get opts then return none
+    unless ← Cex.hasAbstractInductive sp.st do return none
+    let opts' := smt.datatypesLibrary.set (smt.datatypes.set opts "smt") true
+    tryCatchRuntimeEx (withOptions (fun _ => opts') do
+        let ((_, asserts), st) ← (buildProblem sp.goalTy sp.facts sp.userGiven).run
+          { replayRules := sp.replayRules, replayTactics := sp.replayTactics }
+        if (renderScript st asserts sp.solver) == renderScript sp.st sp.asserts sp.solver then
+          return none
+        trace[smgmt.counterexample] "the model of the problem with SMT-LIB datatypes"
+        some <$> counterexampleMessage g st (fun ts => renderScript st asserts sp.solver (some ts))
+          (run (isQuantified st asserts)))
+      fun ex => do
+        if ex.isInterrupt then throw ex
+        trace[smgmt.counterexample] "no model with SMT-LIB datatypes: {ex.toMessageData}"
+        return none
 
 register_option smt.normalizeFirst : Bool := {
   defValue := false
@@ -1844,6 +2041,8 @@ register_option smt.normalizeFirst : Bool := {
 the solver had answered. -/
 def failureMessage (bud : Budget) (f : AttemptFailure) : TacticM MessageData := do
   unless ← bud.exhausted do return f.err
+  -- (a `sat` answer that ended the call, with its counterexample)
+  if let some m := f.cex then return m
   let el ← bud.elapsedMs
   let what :=
     if f.proved then
@@ -2004,7 +2203,10 @@ def evalSmtCore (only : Bool) (args : Array Term) : TacticM Unit := do
         s.restore
         setGoals (g0 :: rest)
         let s1 ← saveState
-        let capB ← bud.capped (smt.autoWholeFirst.get opts)
+        -- (a firm cap: a replay that the ground check confirms is not freed from it,
+        -- `Budget.unspeculative`; scaling's `scale_unroll_256`: its `grind` ran 5.6 s under the
+        -- 400-ms cap, and the call ran out of budget)
+        let capB ← bud.capped (smt.autoWholeFirst.get opts) (firm := true)
         let f? ← wholeAttempt iopts capB
         if let some none := f? then setGoals rest; return
         -- (no quantifier below the prenex binders: the whole-goal attempt does not apply, the
@@ -2039,6 +2241,19 @@ def evalSmtCore (only : Bool) (args : Array Term) : TacticM Unit := do
         instanceRoute iopts bud
     else if recMode == "proof" && solver == .cvc5 && !trust then proofRoute opts bud
     else instanceRoute opts bud
+  catch ex =>
+    -- the call fails with a final `unknown`: a candidate counterexample, if its check confirms
+    -- it (`smt.counterexampleUnknownTimeout`; nothing of this runs unless the call fails so)
+    if ex.isInterrupt || ex.isRuntime then throw ex
+    let some (err, cand) ← bud.unknownRef.get | throw ex
+    unless (← ex.toMessageData.toString) == err do throw ex
+    let m? ← profiled plog "counterexample (unknown)" <| tryCatchRuntimeEx cand fun ex' => do
+      if ex'.isInterrupt then throw ex'
+      trace[smgmt.counterexample] "`unknown`: {ex'.toMessageData}"
+      pure none
+    match m? with
+    | some m => throwError m
+    | none => throw ex
   finally
     let tEnd ← IO.monoNanosNow
     let items := (← plog.get).toList.map fun (l, t) => m!"{l}: {t.toUInt64}ms"

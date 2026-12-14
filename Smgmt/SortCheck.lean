@@ -12,12 +12,13 @@ have comparable type", "Cannot partially apply functions"); a *well-sorted* mist
 make the solver answer `sat` on a true goal, or — through an encoding that is unsound w.r.t. Lean
 — a wrong `unsat` that the reconstruction then fails to replay.
 
-The checker knows the core theory, integer/real arithmetic, and the symbols the script declares
-(`declare-sort`, `declare-fun`, `declare-const`, `declare-datatypes`). Terms built from other
-theory symbols (templates of `@[smt_op]`, `select`/`store`, …) have an unknown sort: they are not
-flagged, but their arguments are still checked. Used by the tests (`set_option smt.checkSorts
-true`), and by the tactic when that option or the environment variable `SMT_CHECK_SORTS=1` is set
-(then an ill-sorted script is an error instead of being sent).
+The checker knows the core theory, integer/real arithmetic, arrays (`select`, `store`), the core
+set operations, and the symbols the script declares (`declare-sort`, `declare-fun`,
+`declare-const`, `declare-datatypes`). Terms built from other theory symbols (templates of
+`@[smt_op]`, …) have an unknown sort: they are not flagged, but their arguments are still checked.
+Used by the tests (`set_option smt.checkSorts true`), by the tactic when that option or the
+environment variable `SMT_CHECK_SORTS=1` is set (then an ill-sorted script is an error instead of
+being sent), and by the translation of `@[smt_op]` applications (`Smgmt.templateSort`).
 -/
 namespace Smgmt.SortCheck
 
@@ -70,6 +71,7 @@ partial def infer (vars : Std.HashMap String SExpr) (t : SExpr) : M (Option SExp
       expect s!"body of {q}" (← infer vars body) boolS
       return some boolS
     inferApp vars t q [.list bs, body]
+  | .list [.atom "as", _, s] => return some s
   | .list [.atom "_", .atom b, .atom w] =>
     if b.startsWith "bv" then return some (.list [.atom "_", .atom "BitVec", .atom w])
     return none
@@ -144,6 +146,36 @@ where
     | "to_real" => return some realS
     | "to_int" => return some intS
     | "is_int" => return some boolS
+    -- arrays (`select`/`store` of `@[smt_op]` templates and handlers)
+    | "select" | "store" =>
+      let n := if f == "select" then 2 else 3
+      if args.length != n then err s!"{f} with {args.length} arguments: {t}"; return none
+      let some a := ss.head! | return none
+      let .list [.atom "Array", i, v] := a | err s!"{f} on a non-array of sort {a} in {t}"; return none
+      if let some s := ss[1]! then
+        if s != i then err s!"{f}: index of sort {s}, expected {i} in {t}"
+      if f == "store" then
+        if let some s := ss[2]! then
+          if s != v then err s!"store: value of sort {s}, expected {v} in {t}"
+      return some (if f == "select" then v else a)
+    -- (finite) sets
+    | "set.member" | "set.insert" =>
+      if args.length < 2 then err s!"{f} with {args.length} arguments: {t}"; return none
+      let some st := ss.getLast! | return if f == "set.member" then some boolS else none
+      let .list [.atom "Set", el] := st | err s!"{f} on a non-set of sort {st} in {t}"; return none
+      for s in ss.dropLast do
+        if let some s := s then
+          if s != el then err s!"{f}: element of sort {s}, expected {el} in {t}"
+      return some (if f == "set.member" then boolS else st)
+    | "set.union" | "set.inter" | "set.minus" | "set.subset" =>
+      if args.length != 2 then err s!"{f} with {args.length} arguments: {t}"; return none
+      let s ← sameOf f
+      if let some s := s then
+        unless s matches .list [.atom "Set", _] do err s!"{f}: non-set sort {s} in {t}"
+      return if f == "set.subset" then some boolS else s
+    | "set.singleton" =>
+      if args.length != 1 then err s!"{f} with {args.length} arguments: {t}"; return none
+      return ss.head!.map fun s => .list [.atom "Set", s]
     | _ =>
       match env.funs[f]? with
       | some (dom, r) =>

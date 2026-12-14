@@ -35,6 +35,12 @@ import Tests.ProofReconBridge
 import Tests.ProofReconTypes
 import Tests.ProofReconRoute
 import Tests.ProofReconClosure
+import Tests.ProofReconScale
+import Tests.ProofReconProofArgs
+import Tests.ProofReconBridgeDefs
+import Tests.ProofReconArith
+import Tests.ProofReconTheories
 import Tests.ScriptNames
 import Tests.WholeSplit
 import Tests.ReadmeExamples
+import Tests.Counterexample

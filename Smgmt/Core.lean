@@ -7,6 +7,8 @@ public import Smgmt.Mono
 public import Smgmt.Solver
 public import Smgmt.Reconstruct
 public import Smgmt.Budget
+public import Smgmt.CexDefs
+public import Smgmt.Counterexample
 public import Smgmt.Normalize
 public import Smgmt.Trust
 public import Smgmt.Instances

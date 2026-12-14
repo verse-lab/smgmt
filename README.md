@@ -50,9 +50,35 @@ example (a : Nat) (h : 0 < a) : 0 < double a := by smt only [double_pos]  -- onl
 
 When `smt` fails, it says why:
 * the solver said **`sat`**: the goal does not follow from the facts it was given. It may be
-  false, or a lemma may be missing;
-* the solver said **`unknown`** or ran out of time;
+  false, or a lemma may be missing. `smt` shows a **counterexample** (below);
+* the solver said **`unknown`** or ran out of time (a counterexample is shown if a candidate
+  model passes the kernel's check);
 * the solver proved the goal, but **reconstruction failed**. The goal is then not closed.
+
+## Counterexamples
+
+```lean
+example (a b : Int) (h : a > 2) : a < b := by smt
+-- error: smt: the goal is false: kernel-checked counterexample
+--   a := 3
+--   b := 0
+```
+
+When the solver says `sat`, `smt` asks it for a model and shows the values of the goal's
+variables, functions (also SMT arrays) as `fun x => if x = 0 then 5 else 7`. Then it
+substitutes them into the goal and lets the Lean kernel evaluate the hypotheses and the goal with
+`decide`; where `decide` cannot (a quantifier over `Int`, an `∃` goal, an equality of functions),
+the kernel checks a proof by `grind` or by `smt` itself instead. One of three things is reported:
+* **kernel-checked counterexample**: the goal is false;
+* **not a counterexample in Lean**: a hypothesis fails at these values, or the goal holds. The
+  solver did not know some fact, such as a lemma or a definition to unfold. Give it more facts;
+* **not checked**, with the reason: a value of an abstract type (`String`), a quantifier over
+  an infinite type or no `Decidable` instance (and no proof found), a function without a
+  definition, or the time limit.
+
+An abstract type `α : Type` of the goal is checked as `Fin n`, with the model's `n` elements
+(`ULift (Fin n)` for `α : Type u`). Values of `List`, `Option`, `Prod` and your inductive types
+come from the model of the same problem with SMT-LIB datatypes (`[1, 2]`, `some 3`, `(1, 0)`).
 
 ## What it understands
 
@@ -99,6 +125,10 @@ example (acc : Account) (x : Int) (hx : 0 < x) :
 | `smt.solver` | `"cvc5"` | main solver; z3 is raced alongside it (`smt.portfolio`) |
 | `smt.solverArgs` | `""` | extra solver options, for example `"--finite-model-find"` |
 | `smt.dump` | `""` | file to write the SMT-LIB query to |
+| `smt.counterexample` | true | show a counterexample when the solver says `sat` |
+| `smt.counterexampleTimeout` | 5000 | milliseconds for checking it with the kernel |
+| `smt.counterexampleUnknownTimeout` | 2000 | after `unknown`: milliseconds for asking solvers for a candidate model, shown only if the kernel confirms it (0: off) |
+| `smt.counterexampleNative` | false | check it with compiled code instead (`decide +native`): trusts the compiler, and cannot be interrupted |
 | `trace.smgmt` | false | what the tactic does; `trace.smgmt.profile` gives the time per step |
 
 The default time limits are short, so failures come fast while you develop. For hard goals, set
@@ -162,7 +192,11 @@ Setups, timings and the history of these runs are in [DETAILS.md](DETAILS.md#ben
 
 ## Limitations
 
-* No counterexamples. When the solver says `sat`, `smt` reports it but does not show a model.
+* Counterexamples are values from the solver's model. Quantifiers over infinite types are
+  checked only if `grind` or `smt` proves them, and with `smt only []` the solver does not know
+  `List.length` or `++`, so many counterexamples cannot be checked in Lean, or are not
+  counterexamples there. Goals over lists that need the lemma library usually end `unknown`,
+  without a counterexample.
 * Reconstruction can fail where the solver succeeds, for example on long chains of `if`s (16 or
   more) and on some non-linear arithmetic.
 * On goals that need `grind`'s built-in theories (rings, `Fin`, `Array`), `grind` is often

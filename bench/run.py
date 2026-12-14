@@ -15,6 +15,7 @@ Tools (`--tools`, default ours,grind,leansmt): ours, grind, leansmt (reconstruct
   ours-trust, leansmt-trust, auto-z3-trust, auto-cvc5-trust (trust the SMT solver: no proof
   reconstruction, the goal is closed by an axiom) and auto-duper (lean-auto + Duper, which
   reconstructs). lean-auto/Duper run in the sub-project bench/leanauto (Lean v4.36.0).
+  ours-proof, ours-instances: ours with `smt.reconstruction` forced (ours itself: `auto`).
 
 Success rule: exit code 0, no `error:` message and, for the classic tools, no "declaration uses
 'sorry'" warning. Tools with `trust_axioms` (all trust tools, and auto-duper) instead get
@@ -198,6 +199,11 @@ TOOLS["ours-alt"] = Tool("ours-alt", "import Smgmt\n" + "".join(
     _ours_tactic, ROOT / "Bench" / "Gen", ROOT, lambda f: ["lake", "lean", f])
 TOOLS["ours-interp"] = Tool("ours-interp", "import Smgmt\n", _ours_tactic, ROOT / "Bench" / "Gen", ROOT,
                             lambda f: ["lake", "env", "lean", f])
+# ---- ours with the proof-reconstruction route forced (`smt.reconstruction`; `ours` is the default,
+#   `auto`): `--tools ours,ours-proof,ours-instances --interleave` compares the routes
+for _route in ("proof", "instances"):
+    TOOLS[f"ours-{_route}"] = Tool(f"ours-{_route}", f'import Smgmt\nset_option smt.reconstruction "{_route}"\n',
+                                   _ours_tactic, ROOT / "Bench" / "Gen", ROOT, lambda f: ["lake", "lean", f])
 
 # --------------------------------------------------------------------------- problem parsing
 
@@ -435,7 +441,7 @@ def trust_check(tool: Tool, path: Path, out: str) -> str:
     return ""
 
 
-def run_file(tool: Tool, path: Path, limit: float) -> tuple[str, float, str]:
+def run_file(tool: Tool, path: Path, limit: float, save: Path | None = None) -> tuple[str, float, str]:
     rel = os.path.relpath(path, tool.cwd)
     t0 = time.monotonic()
     proc = subprocess.Popen(tool.cmd(rel), cwd=tool.cwd, stdout=subprocess.PIPE,
@@ -447,9 +453,15 @@ def run_file(tool: Tool, path: Path, limit: float) -> tuple[str, float, str]:
             os.killpg(proc.pid, signal.SIGKILL)   # also kills solver children
         except ProcessLookupError:
             pass
-        proc.communicate()
+        out, _ = proc.communicate()
+        if save is not None:
+            save.parent.mkdir(parents=True, exist_ok=True)
+            save.write_text(out or "")
         return "timeout", time.monotonic() - t0, ""
     dt = time.monotonic() - t0
+    if save is not None:
+        save.parent.mkdir(parents=True, exist_ok=True)
+        save.write_text(out)
     # (`IO.monoNanosNow` and `time.monotonic` are both CLOCK_MONOTONIC)
     ends = re.findall(rf"^{END_MARK} (\d+)$", out, flags=re.M)
     if ends:
@@ -620,6 +632,11 @@ def main():
     ap.add_argument("--elab-check", action="store_true")
     ap.add_argument("--proof-heartbeats", type=int, default=None,
                     help="with --elab-check: maxHeartbeats for the manual proofs (default: Lean's)")
+    ap.add_argument("--ours-opts", default="",
+                    help="`;`-separated `set_option` lines added to the header of every ours* tool, e.g. "
+                         "'set_option trace.smgmt true' (diagnostic runs; traces cost time)")
+    ap.add_argument("--save-output", action="store_true",
+                    help="keep each file's output in <out>/raw/<tool>/<id>.out")
     ap.add_argument("--list", action="store_true", help="list problems and exit")
     ap.add_argument("--interleave", action="store_true",
                     help="run problem-major (all tools on a problem, then the next problem) instead of "
@@ -646,6 +663,11 @@ def main():
     for t in tools:
         if t not in TOOLS:
             sys.exit(f"unknown tool {t}; known: {list(TOOLS)}")
+    if a.ours_opts:
+        extra = "".join(l.strip() + "\n" for l in a.ours_opts.split(";") if l.strip())
+        for t in tools:
+            if t.startswith("ours"):
+                TOOLS[t].header += extra
 
     def heartbeats(tool: Tool) -> int:
         if a.heartbeats == 0 and tool.heartbeats_per_s:
@@ -675,7 +697,8 @@ def main():
 
     def work(job):
         tool, p, path = job
-        st, raw, msg = run_file(tool, path, base[tool.name] + a.timeout)
+        save = Path(a.out) / "raw" / tool.name / f"{p.id}.out" if a.save_output else None
+        st, raw, msg = run_file(tool, path, base[tool.name] + a.timeout, save)
         r = Result(p.id, p.category, tool.name, a.mode, st, max(0.0, raw - base[tool.name]), raw, msg)
         print(f"{tool.name:8} {p.id:28} {st:7} {r.time:6.2f}s {msg[:80]}", flush=True)
         return r

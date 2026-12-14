@@ -22,6 +22,9 @@ Configs:
   leansmt        Veil as shipped (lean-smt; each file's `veil.smt.trust`, default true = trusted)
   leansmt-recon  lean-smt with `veil.smt.trust false` (lean-smt reconstructs)
   smgmt          `veil.smt.backend "smgmt"` (always reconstructs, kernel-checked)
+  smgmt-proof, smgmt-instances  smgmt with `smt.reconstruction` forced (smgmt: the default, `auto`)
+
+Every run also writes smgmt's per-call profile (`SMT_PROFILE_LOG`) to <out>/raw/<config>/<example>.profile.jsonl.
 
   python3 bench/veil-main/run.py --configs leansmt,smgmt --jobs 4 --threads 4 --veil-timeout 10
 """
@@ -39,7 +42,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 VEIL = Path(os.environ.get("VEIL", str(Path(__file__).resolve().parents[3] / "veil")))
 PRELUDE = HERE / "Prelude.lean"
-CONFIGS = ["leansmt", "leansmt-recon", "smgmt"]
+CONFIGS = ["leansmt", "leansmt-recon", "smgmt", "smgmt-proof", "smgmt-instances"]
 CHECK_RE = re.compile(r"^(\s*)(#time\s+)?#check_invariants\b")
 
 
@@ -91,13 +94,15 @@ def transform(src: str, config: str, veil_timeout: int | None, drop_manual: bool
         if m:
             out.append(m.group(1) + "#veil_bench_dump")
     pre = []
-    if config == "smgmt" and args_hook:
+    if config.startswith("smgmt") and args_hook:
         pre.append("import Smgmt.Core")
     pre.append(PRELUDE.read_text())
-    if config == "smgmt":
+    if config.startswith("smgmt"):
         pre += ['set_option veil.smt.backend "smgmt"',
                 # measure smgmt alone: no lean-smt counterexample query after a failure
                 "set_option veil.smt.smgmtCounterexamples false"]
+        if config != "smgmt":
+            pre.append(f'set_option smt.reconstruction "{config.removeprefix("smgmt-")}"')
         if args_hook:
             pre.append("macro_rules | `(tactic| veil_smgmt_call) => `(tactic| veil_bench_wrap (smgmt))")
     else:
@@ -128,8 +133,10 @@ def run_one(ex: Path, config: str, args) -> None:
     vcs, calls, log = od / f"{eid}.vcs.jsonl", od / f"{eid}.calls.jsonl", od / f"{eid}.log"
     for f in (vcs, calls):
         f.unlink(missing_ok=True)
+    prof = od / f"{eid}.profile.jsonl"
+    prof.unlink(missing_ok=True)
     env = dict(os.environ, VEIL_BENCH_OUT=str(vcs), VEIL_BENCH_LOG=str(calls),
-               LEAN_NUM_THREADS=str(args.threads))
+               LEAN_NUM_THREADS=str(args.threads), SMT_PROFILE_LOG=str(prof))
     if args.goals:
         env["VEIL_BENCH_GOALS"] = str(od / "goals" / eid)
     if args.only:

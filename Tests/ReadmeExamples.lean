@@ -14,6 +14,15 @@ example (a : Nat) (h : 0 < a) : 0 < double a := by smt only [double_pos]
 example (α : Type) (f : α → α) (a b : α) (h : a = b) (hf : ∀ x, f (f x) = x) :
     f (f a) = b := by smt
 
+-- a counterexample, checked by the kernel
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  a := 3
+  b := 0
+-/
+#guard_msgs in
+example (a b : Int) (h : a > 2) : a < b := by smt
+
 -- register a lemma for every later call
 structure Account where
   balance : Int
