@@ -123,6 +123,7 @@ example (acc : Account) (x : Int) (hx : 0 < x) :
 | `smt.timeout` | 10 | seconds per solver call |
 | `smt.budget` | 2 × `smt.timeout` | seconds for the whole call, reconstruction included |
 | `smt.solver` | `"cvc5"` | main solver; z3 is raced alongside it (`smt.portfolio`) |
+| `smt.reconstruction` | `"auto"` | how the proof is rebuilt: `"proof"` replays cvc5's proof certificate step by step, `"instances"` replays the solver's quantifier instances and closes the rest with `grind`, `"auto"` picks per problem (certificate for large problems, instances for small ones, falling back to the other) |
 | `smt.solverArgs` | `""` | extra solver options, for example `"--finite-model-find"` |
 | `smt.dump` | `""` | file to write the SMT-LIB query to |
 | `smt.counterexample` | true | show a counterexample when the solver says `sat` |
@@ -175,16 +176,16 @@ theorem that depends on it.
 All numbers are for proofs the kernel checks.
 
 * **Veil** (all 24 `#check_invariants` examples, 1653 VCs, on Lean v4.35.0): smgmt proves 1652 in
-  322 s; lean-smt with proof reconstruction proves 1651 in 412 s. smgmt also makes 5 manual
+  309 s; lean-smt with proof reconstruction proves 1650 in 427 s. smgmt also makes 5 manual
   proofs in the examples unnecessary.
 * **Benchmark suites**, as the number of problems solved:
 
   | suite | problems | `smt` | `grind` | lean-smt | lean-auto (Duper) |
   |---|---:|---:|---:|---:|---:|
-  | own suite (lists, arithmetic, quantifiers) | 61 | **58** | 54 | 37 | 22 |
+  | own suite (lists, arithmetic, quantifiers) | 61 | **59** | 54 | 37 | 22 |
   | lean-smt's test suite | 130 | **130** | 115 | 120 | 80 |
-  | grind's test suite (sample) | 142 | 127 | **136** | 59 | 42 |
-  | SMT-LIB UFLIA, verification families | 81 | **71** | 46 | 45 | 24 |
+  | grind's test suite (sample) | 142 | 130 | **136** | 59 | 42 |
+  | SMT-LIB UFLIA, verification families | 81 | **73** | 46 | 45 | 24 |
   | scaling families | 72 | **61** | 40 | 47 | 5 |
   | extensibility (user types and theories) | 74 | **73** | 55 | 40 | 41 |
 

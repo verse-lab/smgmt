@@ -762,13 +762,61 @@ arrays); the `h_*` preambles of `bench/ext_problems.lean` use levels 2 and 3.
 
 ## Benchmarks
 
-Current results: checkpoint 2 at master 2f01b30,
-all tools, one sequential pass at one commit (`bench/run.py --jobs 4`, load ~4-9), solved counts;
-Veil re-run for smgmt after the fix of its relevance regression (master 0ae8f3c).
-smgmt and `grind` run on Lean v4.37.0-rc1, lean-smt (`no_mathlib` branch, `smt +mono [*, hints]`)
-and lean-auto (+ Duper) on v4.36.0. Our library is precompiled to native code (`precompileModules`);
-lean-smt's cvc5 FFI is native too. Times are net of imports. Best lean-smt = `smt` / `smt +trust`,
-best lean-auto = z3 / cvc5 (trust) or Duper (proof); "proof / trust" = reconstructing / trusting the solver.
+Current results: checkpoint 3: the version of 2026-12-14,
+all tools, one sequential pass at one commit on an otherwise idle machine (`bench/run.py --jobs 4`,
+load ~4, 1 h 27 min), with checkpoint 2's settings; solved counts. smgmt and `grind` run on Lean
+v4.37.0-rc1, lean-smt (`no_mathlib` branch, `smt +mono [*, hints]`) and lean-auto (+ Duper) on
+v4.36.0 (the same builds as at checkpoint 2). Our library is precompiled to native code
+(`precompileModules`); lean-smt's cvc5 FFI is native too. Times are net of imports. Best lean-smt =
+`smt` / `smt +trust`, best lean-auto = z3 / cvc5 (trust) or Duper (proof); "proof / trust" =
+reconstructing / trusting the solver.
+
+| suite | problems | `smt` | `smt` (`smt.trust`) | `grind` | best lean-smt (proof / trust) | best lean-auto (Duper / trust) |
+|---|---:|---:|---:|---:|---:|---:|
+| own suite, hints (`bench/problems.lean`) | 61 | **59** | **59** | 54 | 37 / 44 | 22 / 59 |
+| own suite, default lemma DBs | 61 | **59** | **59** | 53 | 37 / 44 | 22 / 59 |
+| lean-smt's test suite (`bench/xeval_problems.lean`, `lsmt_*`) | 130 | **130** | **130** | 115 | 120 / 121 | 80 / 123 |
+| grind's test suite, v4.37.0-rc1 sample (`gt_*`) | 142 | 130 | 130 | **136** | 59 / 67 | 42 / 83 |
+| SMT-LIB 2024 UFLIA, verification families (`bench/smtlib_problems.lean`, 30 s) | 81 | **73** | **76** | 46 | 45 / 45 | 24 / 61 |
+| scaling families, n = 1…256 (`bench/scaling_problems.lean`, 60 s) | 72 | **61** | **65** | 40 | 47 / 49 | 5 / 62 |
+| extensibility, hints (`bench/ext_problems.lean`) | 74 | **73** | **73** | 55 | 40 / 45 | 41 / 60 |
+| extensibility, registered handlers | 74 | **73** | **73** | 68 | 21 / 26 | 32 / 56 |
+
+Median time on solved problems: smgmt 0.07–0.22 s (SMT-LIB 0.33 s, trust 0.18 s), `grind`
+0.02–0.04 s (0.24 s), lean-smt 0.28–0.68 s (1.29 s), lean-auto trust 0.18–0.30 s (0.44–0.46 s).
+These times are wall-clock to the end of the file's last command, minus an import-only baseline
+measured the same way (below, *Timing*: unlike checkpoint 2's, they no longer include the 0-or-80 ms
+cost of the process exit). Total time on the problems solved at both checkpoints, smgmt: own suite
+7.6 → 4.3 s, xeval 44.6 → 23.6 s, SMT-LIB 218.8 → 52.2 s, scaling 85.4 → 52.6 s.
+
+Veil (`#check_invariants` of its 24 examples, 1653 VCs, Lean v4.35.0, smgmt's `lean-v4.35.0` branch, version of 2026-12-14,
+Veil `smgmt-pr` c596f35e; `bench/veil-main/run.py`, `veil.smt.timeout 10`, `LEAN_NUM_THREADS=2`,
+three files at a time on 8 cores, the same settings as the previous Lean v4.35.0 run; time per VC =
+Veil's `totalTime` of the VC and its TR alternative, all VCs):
+
+| config | proved | median VC s | p90 VC s | total VC s |
+|---|---:|---:|---:|---:|
+| smgmt (`veil.smt.backend "smgmt"`, `auto`) | **1652** | 0.141 | 0.344 | **309** |
+| lean-smt, reconstructing (`veil.smt.trust false`) | 1650 | 0.076 | 0.414 | 427 |
+| lean-smt, trusted (Veil as shipped) | 1649 | 0.053 | 0.192 | 309 |
+
+smgmt misses VerticalPaxos `propose_choosable_proposal` (time budget; as in the previous run),
+lean-smt both VerticalPaxos `join_round_*choosable*` VCs and SCP
+`receive_accept_commit_intertwined_safe` (`unknown`; in the previous run the latter was still a
+manual proof in Veil, which its `smgmt-pr` branch has dropped because smgmt proves it), and lean-smt
+trusted also `propose_choosable_proposal`.
+
+Compared with checkpoint 2, smgmt gained 1 problem on the own suite (`hard_nonlinear`, both modes:
+the certificate route), 3 / 2 on xeval (proof / trust: `gt_11515_L43`, `gt_constProp_L300`,
+`gt_constProp_L360`) and 2 on SMT-LIB (`Typeof_ctor`, `FormalParaDeclVec_007`), and lost none. The
+other tools solved the same problems as at checkpoint 2, except lean-auto trust (z3 and cvc5), which
+gained two SMT-LIB problems that it solves at 21–27 s of the 30-s limit (the machine was quieter).
+
+### Checkpoint 2 (history)
+
+Checkpoint 2 at master 2f01b30, all tools, one sequential pass at one commit
+(`bench/run.py --jobs 4`, load ~4-9), solved counts; Veil re-run for smgmt after the fix of its
+relevance regression (master 0ae8f3c). Same toolchains and tools as checkpoint 3.
 
 | suite | problems | `smt` | `smt` (`smt.trust`) | `grind` | best lean-smt (proof / trust) | best lean-auto (Duper / trust) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -784,8 +832,8 @@ best lean-auto = z3 / cvc5 (trust) or Duper (proof); "proof / trust" = reconstru
 Median time on solved problems: smgmt 0.13–0.28 s (SMT-LIB 0.77 s, trust 0.58 s), `grind`
 0.04–0.07 s (0.30 s), lean-smt 0.46–0.95 s (1.32 s), lean-auto trust 0.24–0.38 s (0.81–0.89 s).
 These times are wall-clock to the process exit (minus an import-only baseline), which carries a
-kernel cost of 0 or ~80 ms by chance (below, *Timing*); differences of < 0.1 s between tools on
-small problems are within it.
+kernel cost of 0 or ~80 ms by chance (*Timing*); differences of < 0.1 s between tools on small
+problems are within it.
 
 Veil (`#check_invariants` of its 24 examples, 1476 SMT VCs, 10 s solver limit; `bench/veil/`):
 
@@ -827,7 +875,7 @@ case a one-problem process gets depends on when its threads are started, not on 
 was the same (median 614 / 615 ms). A file with several `smt` calls practically always pays it
 (the hash reaches its final size at the first call). `bench/run.py` now stops the clock at the end
 of the file's last command (a final `#eval` prints `IO.monoNanosNow`), in the problem files and
-the baseline alike; the numbers above, from earlier runs, include the exit.
+the baseline alike (checkpoint 3 on); checkpoint 2's numbers include the exit.
 
 **Time budget** (paired runs, `--interleave --jobs 2`: the version that
 introduced `smt.budget` vs. the one before it, `ours-base`, interpreted as it was; time-to-fail = time of the unsolved problems,
