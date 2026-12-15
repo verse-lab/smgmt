@@ -27,7 +27,10 @@ elab "veil_intro2 " n:num : tactic => do
 set_option linter.unusedVariables false
 open Classical
 set_option smt.solverArgs "--finite-model-find --nl-ext-tplanes --enum-inst-interleave --cegqi-midpoint --simplification=none"
-set_option smt.timeout 10
+-- cvc5 only, with a generous limit: the test is about cvc5's proof certificate, and under load z3
+-- could win the race (no certificate), making the outcome depend on the machine's load
+set_option smt.portfolio false
+set_option smt.timeout 60
 set_option smt.reconstruction "proof"
 set_option smt.reconstructTimeout 10000
 

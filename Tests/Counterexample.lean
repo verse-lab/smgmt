@@ -524,6 +524,144 @@ hint: the solver did not know a fact that holds in Lean (a lemma, a definition t
 set_option smt.solver "z3" in
 example (xs ys : List Int) (h : xs.length = 3) : (xs ++ ys).length ≥ 4 := by smt only []
 
+/-! ## The goal as the user stated it
+
+A counterexample refutes the user's goal closed over all its locals, `¬ ∀ x₁ … xₙ, goal`: the
+kernel checks that claim. A local that the solver did not see (in no hypothesis and not in the
+goal) needs a value too: one of its type, chosen so that the types of the later locals have values
+too, and shown marked "(not from the solver)". If a local's type is empty at the solver's values,
+there is no counterexample there (verse-lab/smgmt#1: `i : Fin n` at `n := 0`; the solver's sorts
+are never empty); if it is empty only at the chosen values, the counterexample is not checked. -/
+
+/--
+error: smt: the solver's model is not a counterexample in Lean: `i : Fin 0` has no element
+  n := 0
+-/
+#guard_msgs in
+example (n : Nat) (i : Fin n) : n > 0 := by smt
+
+/--
+error: smt: the solver's model is not a counterexample in Lean: `i : Fin 0` has no element
+  n := 0
+-/
+#guard_msgs in
+set_option smt.counterexampleNative true in
+example (n : Nat) (i : Fin n) : n > 0 := by smt
+
+-- a binder of the target (introduced: `i✝`)
+/--
+error: smt: the solver's model is not a counterexample in Lean: `i✝ : Fin 0` has no element
+  n := 0
+-/
+#guard_msgs in
+example (n : Nat) : ∀ i : Fin n, n > 0 := by smt
+
+/--
+error: smt: the solver's model is not a counterexample in Lean: `x : Empty` has no element
+-/
+#guard_msgs in
+example (x : Empty) : False := by smt
+
+-- a dependent local used only through its type: a value of its type
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  n := 1
+  i := 0  (not from the solver)
+-/
+#guard_msgs in
+example (n : Nat) (h : n > 0) (i : Fin n) : n > 1 := by smt
+
+-- an abstract type that must be inhabited (`a : α`): `Fin 1`, the model's one element
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  α := Fin 1
+  a := 0
+  f := fun x => 1
+-/
+#guard_msgs in
+example (α : Type) (a : α) (f : α → Nat) : f a = 0 := by smt
+
+-- the solver did not see `α` nor `a`: `Fin 1` and its element
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  α := Fin 1  (not from the solver)
+  a := 0  (not from the solver)
+  n := 0
+-/
+#guard_msgs in
+example (α : Type) (a : α) (n : Nat) : n > 0 := by smt
+
+-- the solver did not see `n`: its value is chosen so that `Fin n` has an element (`n := 0` made
+-- it empty, and the false goal was reported as "not a counterexample")
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  n := 1  (not from the solver)
+  i := 0  (not from the solver)
+  x := 0
+-/
+#guard_msgs in
+example (n : Nat) (i : Fin n) (x : Nat) : x = 1 := by smt
+
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  m := 0  (not from the solver)
+  n := 1  (not from the solver)
+  i := 0  (not from the solver)
+  x := 0
+-/
+#guard_msgs in
+example (m n : Nat) (i : Fin (n - m)) (x : Nat) : x = 1 := by smt
+
+-- no value tried for `n` gives `Fin (n - n)` an element, and the solver did not see `n`: not
+-- checked (the goal holds), not "not a counterexample"
+/--
+error: smt: the solver found a counterexample, not checked: no value for `i`
+  x := 0
+-/
+#guard_msgs in
+example (n : Nat) (i : Fin (n - n)) (x : Nat) : x = 1 := by smt
+
+-- the solver's value `n := 0` makes `Fin n` empty: its model is not a counterexample
+/--
+error: smt: the solver's model is not a counterexample in Lean: `i : Fin 0` has no element
+  n := 0
+  x := 0
+-/
+#guard_msgs in
+example (n : Nat) (h : n < 1) (i : Fin n) (x : Nat) : x = 1 := by smt
+
+-- an instance argument that the hypotheses or the goal use: synthesised (from the global
+-- instances, not the argument itself) and shown
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  [Inhabited Nat] := instInhabitedNat
+  x := 1
+-/
+#guard_msgs in
+example [Inhabited Nat] (x : Nat) (h : x > default) : x = 5 := by smt
+
+/--
+error: smt: the solver's model is not a counterexample in Lean: the goal holds at
+  [Inhabited Nat] := instInhabitedNat
+  x := 0
+hint: the solver did not know a fact that holds in Lean (a lemma, a definition to unfold, or a detail of the encoding): give it more facts, e.g. `smt [lemma]`
+-/
+#guard_msgs in
+example [Inhabited Nat] (x : Nat) : x = default := by smt
+
+-- `α` is empty by `h`, but `a : α`: the goal holds (`h a`)
+#guard_msgs in
+example (α : Type) (h : α → False) (a : α) (n : Nat) : n > 0 := by smt
+
+-- the same with a function into `Empty`, which the solver did not see: no value for it, and the
+-- goal holds (`e a : Empty`)
+/--
+error: smt: the solver found a counterexample, not checked: the function `e` is uninterpreted (no value)
+  n := 0
+-/
+#guard_msgs in
+example (α : Type) (e : α → Empty) (a : α) (n : Nat) : n > 0 := by smt
+
 /-! ## Not checked -/
 
 -- values of abstract types (`String` is a structure over `ByteArray`, an abstract sort)

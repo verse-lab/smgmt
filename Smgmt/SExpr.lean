@@ -132,10 +132,23 @@ terms of the problem replaced by those terms:
   `(@quantifiers_skolemize (forall ((x₁ σ₁) … (xₙ σₙ)) φ) i)` is the `i`-th of the witnesses of
   `∃ x₁ … xₙ, ¬φ` that cvc5 introduced when the formula `¬∀ x₁ … xₙ, φ` (its rewritten form of a
   subformula of the problem, possibly at instances and other skolems) became true.
+* a higher-order application `(@ f a)`, as cvc5 prints the application of an uninterpreted function
+  in the terms of an elaborated proof (`(@ (@ g x) y)`), ↦ `(f a)` (`(g x y)`): not a skolem.
 -/
 partial def unSkolemDefs : SExpr → StateM (Std.HashMap String SExpr) SExpr
   | .atom a => pure (.atom a)
   | .list [.atom "@purify", t] => unSkolemDefs t
+  | s@(.list [.atom "@", _, _]) => do
+    -- (the spine: head and arguments)
+    let rec spine : SExpr → SExpr × List SExpr
+      | .list [.atom "@", f, a] => let (h, as) := spine f; (h, as ++ [a])
+      | h => (h, [])
+    let (h, args) := spine s
+    let args ← args.mapM unSkolemDefs
+    match h with
+    | .atom g => if g.startsWith "@" then return .list (.atom "@" :: (← unSkolemDefs h) :: args)
+                 else return .list (.atom g :: args)
+    | _ => return .list (.atom "@" :: (← unSkolemDefs h) :: args)
   | s@(.list (.atom h :: args)) => do
     if h.startsWith "@" then
       let a := s!"{h}_{hash s.toString}"
@@ -269,12 +282,16 @@ end
 
 end SExpr
 
-/-- SMT-LIB symbol sanitisation: keep simple-symbol characters, replace the rest. -/
+/-- SMT-LIB symbol sanitisation: keep simple-symbol characters, replace the rest, and `!`, by `_`.
+`!` is reserved for the names of bound variables (`Smgmt.boundVarName`, `Smgmt.axVar`; z3's
+internal names, skolems `x!1!5` and model values `U!val!0`, have it too): a sanitised name never
+contains it, so no declared symbol or label can capture or clash with a bound variable
+(verse-lab/smgmt#2: the local `x!0` was captured by the binder `x!0` of `∃ x`). -/
 def sanitizeSymbol (s : String) : String := Id.run do
   let mut out := ""
   for c in s.toList do
     if c.isAlphanum || c == '_' || c == '.' || c == '-' || c == '+' || c == '*' || c == '<' ||
-        c == '>' || c == '=' || c == '/' || c == '?' || c == '!' || c == '$' || c == '%' ||
+        c == '>' || c == '=' || c == '/' || c == '?' || c == '$' || c == '%' ||
         c == '&' || c == '^' || c == '~' then
       out := out.push c
     else

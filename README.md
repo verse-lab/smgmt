@@ -71,7 +71,10 @@ substitutes them into the goal and lets the Lean kernel evaluate the hypotheses 
 the kernel checks a proof by `grind` or by `smt` itself instead. One of three things is reported:
 * **kernel-checked counterexample**: the goal is false;
 * **not a counterexample in Lean**: a hypothesis fails at these values, or the goal holds. The
-  solver did not know some fact, such as a lemma or a definition to unfold. Give it more facts;
+  solver did not know some fact, such as a lemma or a definition to unfold. Give it more facts.
+  Or a variable has no value at the solver's values (`i : Fin 0` at `n := 0`: the solver's types
+  are never empty). Values of variables the solver did not see are chosen by `smt` (so that the
+  types of the others have values) and marked "(not from the solver)";
 * **not checked**, with the reason: a value of an abstract type (`String`), a quantifier over
   an infinite type or no `Decidable` instance (and no proof found), a function without a
   definition, or the time limit.

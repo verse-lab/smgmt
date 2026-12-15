@@ -114,10 +114,12 @@ as an untrusted oracle and rebuilds every proof in Lean; nothing the solver says
 translation or solver bug can only make `smt` fail.
 
 The same holds for counterexamples (*Counterexamples* below): "kernel-checked counterexample"
-means that the kernel evaluated `decide` of the hypotheses and the negated goal, at the values, to
-`true`; "checked by native evaluation" (`smt.counterexampleNative`) trusts the compiler instead;
-everything else is the solver's model as it is, labelled "not checked" or "not a counterexample in
-Lean".
+means that the kernel type-checked a proof of the negation of the goal as the user stated it,
+closed over all its locals, `¬ ∀ x₁ … xₙ, goal` (the values of the locals, proofs of the
+hypotheses at them, and the refutation of the goal there: `decide`, or a tactic's proof);
+"checked by native evaluation" (`smt.counterexampleNative`) is the same claim with the decided
+parts asserted by an axiom of a native evaluation, which trusts the compiler; everything else is
+the solver's model as it is, labelled "not checked" or "not a counterexample in Lean".
 
 `smt.trust` exists for debugging (is a failure the solver's or the reconstruction's?) and for
 measuring what reconstruction costs. It closes goals with the axiom `Smgmt.smtTrusted`, warns on
@@ -379,12 +381,25 @@ The solver is an **untrusted oracle**. Nothing it says is believed. The instance
    3`). If cvc5 refutes a quantified core fact
    without reporting an instance (preprocessing such as variable elimination), it is asked again with
    `--no-var-elim-quant --no-var-ineq-elim-quant --miniscope-quant=off --cond-var-split-quant=off`
-   (time limit: 3× that of the first answer). Instances of quantifiers that cvc5's miniscoping
+   (time limit: 3× that of the first answer). If that gives no replayed answer either, cvc5 is
+   asked once more with its original options and the proof elaborated, not printed
+   (`--check-proofs --proof-check=none`, `elaborateArgs`): the instantiations of an elaborated
+   proof include those inside the rewriter's proofs. (`∀ x y, f x = y` is split into
+   `∀ x, ∀ y, y = f x`, and the inner quantifier is false — variable elimination — by its instance
+   at `y := f x - 1`; without that rewrite cvc5 answers `unknown`, it tries `y := 0` only; an
+   answer that came with a certificate, `auto` on a small problem, has them already.
+   `Tests/InstancesElaborated.lean`.) Instances of quantifiers that cvc5's miniscoping
    derived from ours (a ground disjunct pulled out, or `∀ x y, A x ∨ B y` split into
    `(∀ x, A x) ∨ (∀ y, B y)`) are mapped back to our facts (`Smgmt/Instances.lean`): by the
    (unique) names of our bound variables, combining the instances of the parts, and filling parts
    that cvc5 shares with other facts or renamed from quantifiers with the same variable sorts and
-   symbols (an over-approximation; every instance is true). **Quick replay:** at most 16
+   symbols (an over-approximation; every instance is true). A binder of the fact that is free in
+   such a quantifier (the `x` of `∀ y, y = f x` above) takes the values of the instances of the
+   fact's quantifiers over it, substituted into the others' instances too (`bindFree`), or an
+   arbitrary element (`freeVarElem`: the instance holds for every value; one fresh constant per
+   sort in the ground problem, any term of the type in the replay). The applications `(@ f a)` of
+   an elaborated proof's terms are read as `(f a)` (`SExpr.unSkolemDefs`; they were taken for
+   skolems). **Quick replay:** at most 16
    instances, all of our facts' own quantifiers and without solver skolems (most Veil VCs: 1–10),
    are replayed at once by the first `grind` stage (step 5, unsat core only); only if that fails
    come the ground check and the full replay. **Ground check:** the solver is then
@@ -430,7 +445,9 @@ The solver is an **untrusted oracle**. Nothing it says is believed. The instance
    arithmetic close problems on which cvc5 gives up or times out (`hard_pigeonhole`: `∀ x, f x <
    3` and injectivity, no ground terms; linear `mod` by constants), and a z3 `sat` ends a hopeless
    call early. With `smt.trust`, z3's `unsat` suffices. Otherwise its answer has no
-   instantiations: z3 is asked again, on its unsat core only, for a **proof**
+   instantiations (nor has an answer of z3 as the solver, `smt.solver "z3"`, which was replayed
+   with no instance at all until the fix of `fromZ3`: `∀ y, c = y` failed, `Tests/Portfolio.lean`):
+   z3 is asked again, on its unsat core only, for a **proof**
    (`Smgmt/Z3Proof.lean`), whose `(_ quant-inst t₁ … tₙ)` steps instantiate z3's preprocessed
    version of our facts, which keeps our `:qid` and the unique names of our bound variables, so
    the `tᵢ` are instances of our facts (destructive equality resolution, which eliminates bound
@@ -582,14 +599,30 @@ final, and an `unsat` path is unchanged: nothing is computed before the attempt 
   `(1, 0)`). Its message replaces the first one only if its check decides (a counterexample, or
   not one); if it does not answer `sat`, the first message stays. Either model is only a source
   of candidate values: the check below is the same.
-* **The check.** In the context of the goal the solver saw (after `preprocess`, the splits and
-  normalisation), the values are substituted for the local variables; local instances of closed
-  types are synthesised. The parts — each hypothesis, and the negated goal — must be closed (no
-  abstract element, type or function without a value left) and decidable (a `Decidable` instance
-  is synthesised; a quantifier over an infinite type has none). Then the kernel evaluates
-  `decide (h₁ ∧ … ∧ hₙ ∧ ¬goal)`: the theorem `decide P = true := Eq.refl true` is type-checked by
-  `Environment.addDeclCore` and the resulting environment is discarded — nothing is added to the
-  user's environment, no auxiliary theorem or axiom. If `decide P` is `false` (the same with
+* **The check** (`Cex.validate`) is against the goal as the user stated it (`CexOrigin`, recorded
+  at the tactic's entry, whose `intros` makes the target's binders locals of every preprocessed
+  goal), not against the goal the solver saw (after `preprocess`, the splits and normalisation:
+  a split goal's or a destructured `∃`'s new locals are not the user's). Every local of the
+  user's goal needs a value: the model's (for the locals the preprocessed goal kept), a
+  synthesised instance, or — for a local in neither a hypothesis nor the goal at the values,
+  which the solver did not see — a value of its type (`Cex.defaultCandidates`: a synthesised
+  instance, `0`–`3`, `default`, a one-element stand-in for a type), chosen so that the types of
+  the later locals have values too (`Cex.defaultValues`: backtracking over the values of the
+  locals a later type depends on, at most 8 each and 64 alternatives in all: `n := 1` for
+  `(n : Nat) (i : Fin n)`), shown with a verdict and marked "(not from the solver)"; an
+  instance argument the hypotheses or the goal use is shown as `[Inhabited Nat] :=
+  instInhabitedNat`. If a type has no value and Lean proves it empty at the model's values
+  (`nofun`, `decide`: `i : Fin 0` in `(n : Nat) (i : Fin n) : n > 0` at `n := 0`), the model is
+  not a counterexample (the solver's sorts are never empty); if it is empty only at the chosen
+  values (`Fin (n - n)`), the counterexample is not checked ("no value for `i`"). The parts —
+  each hypothesis of the user's goal, and its negated target — must be closed (no abstract
+  element, type or function without a value left) and decidable (a `Decidable` instance is
+  synthesised; a quantifier over an infinite type has none). The claim `¬ ∀ x₁ … xₙ, goal` is
+  proved by `fun h => hng (h v₁ … vₙ)`, with the parts' proof `of_decide_eq_true (Eq.refl
+  true)` of `h₁ ∧ … ∧ hₙ ∧ ¬goal` (its projections are the hypotheses' proofs and `hng`), and
+  type-checked by `Environment.addDeclCore` — the kernel evaluates `decide` there — and the
+  resulting environment is discarded: nothing is added to the user's environment, no auxiliary
+  theorem or axiom. If `decide P` is `false` (the same with
   `= false`), the parts are evaluated one by one: a failing hypothesis, or the goal holding,
   means the solver's model is not a counterexample in Lean (it did not know a fact that holds in
   Lean: a lemma, a definition — `smt only []` makes `double` uninterpreted, and its model has
@@ -601,15 +634,15 @@ final, and an `unsat` path is unchanged: nothing is computed before the attempt 
   scoped ones of `Smgmt/CexDefs.lean`, activated only in the discarded environment of the check),
   `α : Sort u` with one element as `PUnit.{u}` (with two or more it stays abstract: `Sort u` may
   be `Prop`). This is a counterexample to the goal, which is universally quantified over `α` (a
-  local of the preprocessed goal; its hypotheses about `α`, instances included, are part of the
+  local of the user's goal; its hypotheses about `α`, instances included, are part of the
   check), but only a confirmed check is reported (a refuted one is not conclusive: the model restricted to
   the elements it names need not satisfy an `∃` hypothesis).
 * **Proofs, where `decide` does not decide** (`Cex.proveParts`): a part without a `Decidable`
   instance (a quantifier over `Int`, the `∀ x, ¬B` of an `∃` goal, an equality of functions, a
   type without `DecidableEq`), or a `decide` the kernel cannot reduce. First, the decidable parts
   are evaluated: one that fails refutes the model. Then the tactics `grind` and `smgmt` try, in
-  this order, to prove the conjunction of the parts (a counterexample) and the negation of each
-  part (a hypothesis fails, or the goal holds: not a counterexample). The proof must be closed
+  this order, to prove the conjunction of the parts (a counterexample: the claim is built from
+  that proof and type-checked) and the negation of each part (a hypothesis fails, or the goal holds: not a counterexample). The proof must be closed
   (no metavariables, no `sorry`) and is type-checked by the kernel against the statement, as
   `decide` (`Environment.addDeclCore`, discarded environment); `collectAxioms` must find only
   `propext`, `Classical.choice` and `Quot.sound` (no `sorryAx`, no `Lean.ofReduceBool`, no user

@@ -95,6 +95,16 @@ def hasSolverSymbol (t : SExpr) : Bool := t.anyAtom isSolverInternal
 def hasUnmappable (t : SExpr) : Bool :=
   t.anyAtom fun a => isSolverInternal a && !a.startsWith "@quantifiers_skolemize"
 
+/-- The arbitrary element that stands for the bound variable `v` of one of our facts where `v` is
+free in a quantifier of the solver's (`FactBinders.forFacts`): an element of its sort
+(`isArbitraryElem`; `groundProblem` makes it one fresh constant per sort, the replay any term of
+the type, `arbitraryTerm`). -/
+def freeVarElem (v : String) : String := s!"@ground_term_free!{v}"
+
+/-- The bound variable of a `freeVarElem`. -/
+def freeVarElem? (a : String) : Option String :=
+  if a.startsWith "@ground_term_free!" then some (a.drop 18).toString else none
+
 /-- Distinct elements, in order. -/
 private def dedup (xs : Array (Array SExpr)) : Array (Array SExpr) := Id.run do
   let mut seen : Std.HashSet (Array SExpr) := {}
@@ -127,6 +137,19 @@ partial def partitions (xs : List Nat) : List (List (List Nat)) :=
       let part := x :: rest.filter sub.contains
       (partitions (rest.filter (!sub.contains ·))).map (part :: ·)
 
+/-- An instance `t` of a fact with binders `vs` whose elements may mention the binders themselves
+(the instances of a quantifier of the solver's in which other binders of the fact are free): the
+binders replaced by their values in `t`, as long as some are left (`none` if they are cyclic). -/
+def bindFree (vs : Array String) (t : Array SExpr) : Option (Array SExpr) := Id.run do
+  let mentions (x : SExpr) : Bool := x.anyAtom vs.contains
+  let mut t := t
+  for _ in [0:vs.size + 1] do
+    unless t.any mentions do return some t
+    let m : Std.HashMap String SExpr := (vs.zip t).foldl (init := {}) fun m (v, x) =>
+      if mentions x then m else m.insert v x
+    t := t.map (·.subst m)
+  return none
+
 /-- The instances of the solver's answer per fact (`FactBinders.forFacts`). -/
 structure FactInstances where
   /-- instances reported for the fact, or combined from the quantifiers over its own binders -/
@@ -150,6 +173,10 @@ of quantifiers the solver derived from it (see the module docstring):
    the variable names of one of them), and splitting a conjunction in a body introduces fresh
    variables. For each partition of the remaining positions, each part is filled from the
    quantifiers whose variable sorts are those of the part and whose symbols all occur in the fact.
+A binder of the fact that is free in a quantifier of rule 1 (cvc5 splits `∀ x y, φ` into
+`∀ x, ∀ y, φ` and instantiates the inner quantifier with `x` free) is filled from the instances of
+a quantifier over it, or else with an arbitrary element (`freeVarElem`: the instances hold for
+every value of it), and its value substituted into the other positions (`bindFree`).
 Rule 2 over-approximates (every instance of a fact is true, so this is sound); the ground problem
 (`groundProblem`) selects what is needed. At most `maxPerFact` combinations per fact, and about
 `maxApprox` from rule 2 in all.
@@ -177,6 +204,10 @@ def FactBinders.forFacts (fb : FactBinders) (res : SolverResult) (maxPerFact : N
   -- 1. quantifiers over binders of one fact: fact ↦ (positions ↦ partial tuples)
   let mut parts : Std.HashMap String (Std.HashMap (Array Nat) (Array (Array SExpr))) := {}
   let mut ownOf : Array (Option String) := #[]
+  -- fact ↦ positions of its binders that occur free in a quantifier of the solver's over its other
+  -- binders (cvc5 splits `∀ x y, φ` into `∀ x, ∀ y, φ` and refutes or instantiates the inner
+  -- quantifier with `x` free: `∀ y, y = f x` at `y := f x - 1`, Tests/QuantifiedInstance.lean)
+  let mut freeOf : Std.HashMap String (Array Nat) := {}
   for h : i in [0:foreign.size] do
     let fq := foreign[i]
     let pos := fq.vars.filterMap fb.varPos.get?
@@ -184,6 +215,11 @@ def FactBinders.forFacts (fb : FactBinders) (res : SolverResult) (maxPerFact : N
     unless pos.size == fq.vars.size && pos.all (·.1 == f) do ownOf := ownOf.push none; continue
     ownOf := ownOf.push (some f)
     used := used.set! i true
+    if let some (fvs, _, _) := fb.facts.get? f then
+      let atoms := fq.tuples.foldl (fun acc t => t.foldl (fun acc x => x.atoms acc) acc) fq.q.atoms
+      for h : j in [0:fvs.size] do
+        if atoms.contains fvs[j] && !fq.vars.contains fvs[j] then
+          unless (freeOf.getD f #[]).contains j do freeOf := freeOf.insert f ((freeOf.getD f #[]).push j)
     let idx := pos.map (·.2)
     let perm := (List.range idx.size).toArray.qsort (fun a b => idx[a]! < idx[b]!)
     let key := perm.map (idx[·]!)
@@ -212,6 +248,15 @@ def FactBinders.forFacts (fb : FactBinders) (res : SolverResult) (maxPerFact : N
     let own := (parts.getD f {}).toArray
     let covered := own.foldl (fun acc (k, _) => acc ++ k) #[]
     unless covered.toList.eraseDups.length == covered.size do continue
+    -- (a binder free in a quantifier of the solver's over others: the instances of that quantifier
+    -- hold for every value of it, so an arbitrary element if no quantifier over it has instances)
+    let free := (freeOf.getD f #[]).filter (!covered.contains ·)
+    let own := if free.isEmpty then own else own.push (free, #[free.map fun j => .atom (freeVarElem fvs[j]!)])
+    let covered := covered ++ free
+    -- (the instances of a quantifier with free binders mention them: their values in the
+    -- combination, `bindFree`)
+    let combine (n : Nat) (groups : List (Array Nat × Array (Array SExpr))) : Array (Array SExpr) :=
+      if freeOf.contains f then (combine n groups).filterMap (bindFree fvs) else combine n groups
     let missing := (List.range fvs.size).filter (!covered.contains ·)
     if missing.isEmpty then
       unless exact.contains f do order := order.push f
@@ -248,13 +293,15 @@ def FactBinders.forFacts (fb : FactBinders) (res : SolverResult) (maxPerFact : N
 
 /--
 The ground problem of the instances `insts` (fact ↦ tuples): the assertions `asserts` with every
-quantified fact replaced by its instances (named `I{k}`), and without the named assertions with
+quantified fact replaced by its instances (labels `I{k}`, new symbols: `freshSymbol` on the script's
+symbols `used`), and without the named assertions with
 nested quantifiers (the unnamed auxiliary axioms of the encoding stay). An instance element that is a
-solver-chosen arbitrary element becomes one fresh constant per sort (the replay, too, uses one term
-per type); instances with other solver-internal symbols are left out. Returns the declarations of
+solver-chosen arbitrary element, and an arbitrary element standing for a free binder anywhere in it
+(`freeVarElem`), becomes one fresh constant per sort (the replay, too, uses one term per type);
+instances with other solver-internal symbols are left out. Returns the declarations of
 those constants, the assertions and, per instance name, the fact and the tuple.
 -/
-def FactBinders.groundProblem (fb : FactBinders) (asserts : Array SExpr)
+def FactBinders.groundProblem (fb : FactBinders) (used : Std.HashSet String) (asserts : Array SExpr)
     (insts : Array (String × Array (Array SExpr))) :
     Array SExpr × Array SExpr × Std.HashMap String (String × Array SExpr) := Id.run do
   let byFact : Std.HashMap String (Array (Array SExpr)) := insts.foldl (fun m (q, ts) => m.insert q (m.getD q #[] ++ ts)) {}
@@ -262,6 +309,7 @@ def FactBinders.groundProblem (fb : FactBinders) (asserts : Array SExpr)
   let mut decls := #[]
   let mut arb : Std.HashMap SExpr String := {}
   let mut names : Std.HashMap String (String × Array SExpr) := {}
+  let mut used := used
   for a in asserts do
     let .list [.atom "assert", .list [.atom "!", _, .atom ":named", .atom q]] := a
       | out := out.push a; continue
@@ -275,20 +323,28 @@ def FactBinders.groundProblem (fb : FactBinders) (asserts : Array SExpr)
       if t.size != vs.size then continue
       let mut t' := #[]
       for h : i in [0:t.size] do
-        match t[i] with
-        | .atom e =>
-          if isArbitraryElem e then
-            let s := ss[i]!
-            let c := arb.getD s s!"smgmt_arb_{arb.size}"
-            unless arb.contains s do
-              arb := arb.insert s c
-              decls := decls.push (.list [.atom "declare-fun", .atom c, .list [], s])
-            t' := t'.push (.atom c)
-          else t' := t'.push t[i]
-        | x => t' := t'.push x
+        -- (the arbitrary elements in it: the element itself, at the binder's sort, and those
+        -- standing for free binders, at theirs, `freeVarElem`)
+        let elems : Array (String × SExpr) := match t[i] with
+          | .atom e => if isArbitraryElem e then #[(e, ss[i]!)] else #[]
+          | x => (x.atoms.toArray.filterMap fun a => do
+              let v ← freeVarElem? a
+              let (q', j) ← fb.varPos.get? v
+              let (_, ss', _) ← fb.facts.get? q'
+              return (a, ← ss'[j]?)).qsort (·.1 < ·.1)
+        let mut m : Std.HashMap String SExpr := {}
+        for (e, s) in elems do
+          let c := arb.getD s (freshSymbol used s!"smgmt_arb_{arb.size}")
+          unless arb.contains s do
+            arb := arb.insert s c
+            used := used.insert c
+            decls := decls.push (.list [.atom "declare-fun", .atom c, .list [], s])
+          m := m.insert e (.atom c)
+        t' := t'.push (t[i].subst m)
       if t'.any (·.anyAtom fun a => a.startsWith "@" || isSolverInternal a) then continue
       let m : Std.HashMap String SExpr := (vs.zip t').foldl (fun m (v, s) => m.insert v s) {}
-      let n := s!"I{names.size}"
+      let n := freshSymbol used s!"I{names.size}"
+      used := used.insert n
       names := names.insert n (q, t)
       out := out.push (.list [.atom "assert", .list [.atom "!", body.subst m, .atom ":named", .atom n]])
   return (decls, out, names)

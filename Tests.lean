@@ -40,7 +40,10 @@ import Tests.ProofReconProofArgs
 import Tests.ProofReconBridgeDefs
 import Tests.ProofReconArith
 import Tests.ProofReconTheories
+import Tests.ProofReconPinned
+import Tests.InstancesElaborated
 import Tests.ScriptNames
+import Tests.Names
 import Tests.WholeSplit
 import Tests.ReadmeExamples
 import Tests.Counterexample

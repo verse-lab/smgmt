@@ -127,7 +127,13 @@ structure TransState where
   reduceMatchers : Bool := true
   /-- SMT symbol ↦ uninterpreted function. -/
   symFuns : Std.HashMap String FunSym := {}
+  /-- The symbols of the script other than bound variables (`freshName`): declared sorts and
+  functions, datatypes, constructors, selectors, labels and `:qid`s, helper symbols. None contains
+  `!` (`sanitizeSymbol`); every bound variable's name does (`boundVarName`, `axVar`). -/
   usedNames : Std.HashSet String := {}
+  /-- The label of the negated goal's assertion (`freshName "goal"`; a local `goal` must not
+  clash with it, verse-lab/smgmt#3). -/
+  goalName : String := "goal"
   /-- Quantifier-bound variables currently in scope. -/
   bound : Std.HashMap FVarId String := {}
   counter : Nat := 0
@@ -327,17 +333,45 @@ def reservedPrefixes : List String := [
 def isReservedSymbol (s : String) : Bool :=
   reservedSymbols.contains s || reservedPrefixes.any (s.startsWith ·)
 
-def freshName (base : String) : TransM String := do
+/-- A symbol for `base` that is not in `used`: sanitised (`sanitizeSymbol`, so without `!`), not
+reserved, with the least suffix `_i` that makes it new. -/
+def freshSymbol (used : Std.HashSet String) (base : String) : String := Id.run do
   let base := sanitizeSymbol base
   let base := if isReservedSymbol base then "s_" ++ base else base
-  let s ← get
   let mut n := base
   let mut i := 0
-  while s.usedNames.contains n do
+  while used.contains n do
     i := i + 1
     n := s!"{base}_{i}"
+  return n
+
+/--
+A new symbol of the script for `base`, registered in `usedNames`. Every symbol of the script that
+is not a bound variable comes from here, whether it is made from a user's name or generated
+(labels, `lam`, `ap_…`, `cast_…`): one registry, first come first served, so no two things share
+a symbol, whatever the order in which they are named. Bound variables are named apart by their
+`!` (`boundVarName`, `axVar`), which these symbols never contain.
+-/
+def freshName (base : String) : TransM String := do
+  let n := freshSymbol (← get).usedNames base
   modify fun s => { s with usedNames := s.usedNames.insert n }
   return n
+
+/-- The name of a new variable bound by a quantifier of the problem (a fact's prenex binder, a
+nested quantifier, a binder of a β-axiom) with user name `n`: `n!k`, `n` sanitised (without
+`!`), `k` the translation's counter (`Reconstruct.SkMap.counter?` reads it back). Distinct from
+every other bound variable (by `k`), from the variables of the encoding's axioms (`axVar`: no
+digits after the `!`) and from every symbol of the registry (`freshName`: no `!`). -/
+def boundVarName (n : String) : TransM String := do
+  let st ← get
+  modify fun st => { st with counter := st.counter + 1 }
+  return s!"{sanitizeSymbol n}!{st.counter}"
+
+/-- The `i`-th variable of an axiom of the encoding (range, constructor, selector and
+applicator axioms): `x{i}!`, which no symbol of the registry (no `!`) and no `boundVarName`
+(digits after the `!`) can be. A plain `x0` captured a local function `x0 : Nat → Nat` in its
+range axiom `(forall ((x0 Int)) (>= (x0 x0) 0))`. -/
+def axVar (i : Nat) : SExpr := .atom s!"x{i}!"
 
 def isBoundFVar (e : Expr) : TransM Bool := do
   let b := (← get).bound
@@ -736,8 +770,8 @@ partial def transSort (ty : Expr) : TransM SExpr := do
         symFuns := st.symFuns.insert ap { name := ap, key := apKey, arity := 2 }
         pendingFunTys := st.pendingFunTys.push ty }
       if ← isNatType cod then
-        let ax : SExpr := .list [.atom "forall", .list [.list [.atom "f", .atom nm], .list [.atom "x", d]],
-            .list [.atom ">=", .list [.atom ap, .atom "f", .atom "x"], .atom "0"]]
+        let ax : SExpr := .list [.atom "forall", .list [.list [axVar 0, .atom nm], .list [axVar 1, d]],
+            .list [.atom ">=", .list [.atom ap, axVar 0, axVar 1], .atom "0"]]
         modify fun st => { st with auxAsserts := st.auxAsserts.push ax }
       return .atom nm
   let nm ← freshName (← typeDisplayName ty)
@@ -832,8 +866,8 @@ partial def datatypeSort (ty tyW : Expr) : TransM (Option SExpr) := do
     modify fun st => { st with
       decls := st.decls.push (.list [.atom "declare-fun", .atom idx, .list [dt], intSort])
       ctorIdxSyms := st.ctorIdxSyms.insert dtName idx
-      auxAsserts := st.auxAsserts.push (.list [.atom "forall", .list [.list [.atom "x", dt]],
-        natGuard (.list [.atom idx, .atom "x"])]) }
+      auxAsserts := st.auxAsserts.push (.list [.atom "forall", .list [.list [axVar 0, dt]],
+        natGuard (.list [.atom idx, axVar 0])]) }
   let mut ctorDecls : Array SExpr := #[]
   let mut ctorNames : Array SExpr := #[]
   let mut axs : Array SExpr := #[]
@@ -844,7 +878,7 @@ partial def datatypeSort (ty tyW : Expr) : TransM (Option SExpr) := do
     let f : FunSym := { name := cName, key := mkKeyLambda (mkAppN (mkConst c us) params) (fs.map (·.2)),
                         arity := fs.size }
     let srts := (List.range fs.size).toArray.map fun i => (fieldSorts[ci]!)[i]!.getD dt
-    let vars := (List.range fs.size).map fun i => SExpr.atom s!"x{i}"
+    let vars := (List.range fs.size).map axVar
     let binders := (vars.zip srts.toList).map fun (v, s) => SExpr.list [v, s]
     let app := SExpr.app cName vars
     -- `Nat` fields range over the non-negative integers only: without these guards, the
@@ -1229,7 +1263,7 @@ partial def transConstApp (trans : Expr → TransM SExpr) (e : Expr) (c : Name) 
         funs := st.funs.insert key f
         symFuns := st.symFuns.insert nm f }
       if ← isNatType retTy then
-        let vars := (List.range m).map fun i => SExpr.atom s!"x{i}"
+        let vars := (List.range m).map axVar
         let app := SExpr.app nm vars
         let ax := if m == 0 then natGuard app else
           .list [.atom "forall", .list ((vars.zip argSorts.toList).map fun (v, s) => .list [v, s]),
@@ -1354,7 +1388,7 @@ partial def fvarSym (f : Expr) (doms rems : Array Expr) (k : Nat) : TransM FunSy
       | none => some #[f] }
   -- if values of `f`'s type occur (e.g. a quantifier over such functions), `f` is one of them
   if k != 0 && (← get).sorts.contains fTy then discard <| fvarSym f doms rems 0
-  let vars := (List.range k).map fun i => SExpr.atom s!"x{i}"
+  let vars := (List.range k).map axVar
   let binders := (vars.zip argSorts.toList).map fun (v, s) => SExpr.list [v, s]
   let mkForall (bs : List SExpr) (b : SExpr) : SExpr :=
     if bs.isEmpty then b else .list [.atom "forall", .list bs, b]
@@ -1364,7 +1398,7 @@ partial def fvarSym (f : Expr) (doms rems : Array Expr) (k : Nat) : TransM FunSy
     let next ← fvarSym f doms rems (k + 1)
     let some ap := (← get).applies[retSort.toString]? |
       throwError "smt: no applicator for the function sort {retSort}"
-    let y := SExpr.atom s!"x{k}"
+    let y := axVar k
     let yS ← transSort doms[k]!
     let lhs := SExpr.list [.atom ap, SExpr.app nm vars, y]
     let rhs := SExpr.app next.name (vars ++ [y])
@@ -1414,9 +1448,8 @@ partial def transQuant (trans : Expr → TransM SExpr) (isForall : Bool) (n : Na
       try some <$> transSort d.type catch _ => pure none
     return some (id, nm, d.type, srt)
   withLocalDeclD n ty fun x => do
-    let st ← get
-    let vn := s!"{sanitizeSymbol n.toString}!{st.counter}"
-    modify fun st => { st with counter := st.counter + 1, bound := st.bound.insert x.fvarId! vn }
+    let vn ← boundVarName n.toString
+    modify fun st => { st with bound := st.bound.insert x.fvarId! vn }
     let b ← trans (body.instantiate1 x)
     modify fun st => { st with bound := st.bound.erase x.fvarId! }
     let v := SExpr.atom vn
@@ -1478,8 +1511,8 @@ partial def liftLambda (e orig : Expr) : TransM (Option SExpr) := do
       let mut binders := #[]
       let mut guards := #[]
       for z in zs do
-        let vn := s!"{sanitizeSymbol (← z.fvarId!.getDecl).userName.eraseMacroScopes.toString}!{(← get).counter}"
-        modify fun st => { st with counter := st.counter + 1, bound := st.bound.insert z.fvarId! vn }
+        let vn ← boundVarName (← z.fvarId!.getDecl).userName.eraseMacroScopes.toString
+        modify fun st => { st with bound := st.bound.insert z.fvarId! vn }
         binders := binders.push (SExpr.list [.atom vn, ← transSort (← inferType z)])
         if ← isNatType (← inferType z) then guards := guards.push (natGuard (.atom vn))
       try
@@ -2119,8 +2152,8 @@ where transFactCore (type : Expr) (name : String) : TransM SExpr := do
     let mut guards : List SExpr := []
     for v in vals do
       let s ← transSort (← inferType v)
-      let vn := s!"{sanitizeSymbol (← v.fvarId!.getDecl).userName.eraseMacroScopes.toString}!{(← get).counter}"
-      modify fun st => { st with counter := st.counter + 1, bound := st.bound.insert v.fvarId! vn }
+      let vn ← boundVarName (← v.fvarId!.getDecl).userName.eraseMacroScopes.toString
+      modify fun st => { st with bound := st.bound.insert v.fvarId! vn }
       binders := binders ++ [.list [.atom vn, s]]
       if ← isNatType (← inferType v) then guards := guards ++ [natGuard (.atom vn)]
     -- premises are bound too (terms mentioning them are not ground); they can only occur as
