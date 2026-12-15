@@ -191,11 +191,30 @@ def templateSort (tmpl : String) (argSorts : Array (Option SExpr)) (sort : Optio
   unless errs.isEmpty do throw (", ".intercalate errs.toList)
   return s
 
-/-- Check a template at declaration time (parses, uses only `$i` / `$sort`). -/
-def checkTemplate (tmpl : String) : CoreM Unit := do
-  match instTemplate tmpl ((List.range 16).toArray.map fun i => .atom s!"x{i}") (some (.atom "S")) with
+/-- The number of arguments `$i` of a template for the constant `c` (`Translate.lean`): of an
+operator (`smt_op`, `theoryApp?`), the explicit parameters that are neither proofs nor types; of a
+sort (`smt_sort`, `templateSort?`), the explicit parameters. -/
+def templateArity (c : Name) (sort : Bool) : MetaM Nat := do
+  forallTelescope (← getConstInfo c).type fun xs _ => do
+    let mut n := 0
+    for x in xs do
+      let d ← x.fvarId!.getDecl
+      unless d.binderInfo.isExplicit do continue
+      unless sort do
+        if (← try Meta.isProp d.type catch _ => pure false) || (← whnfR d.type).isSort then continue
+      n := n + 1
+    return n
+
+/-- Check the template of the constant `c` (`sort`: an `smt_sort` template) at declaration time:
+it parses, and uses only `$sort` and the `$i` of its arguments (`templateArity`). -/
+def checkTemplate (tmpl : String) (c : Name) (sort : Bool) : MetaM Unit := do
+  let n ← templateArity c sort
+  match instTemplate tmpl ((List.range n).toArray.map fun i => .atom s!"x{i}") (some (.atom "S")) with
   | .ok _ => pure ()
-  | .error e => throwError "smt: invalid SMT-LIB template: {e}"
+  | .error e =>
+    let which := if sort then "explicit arguments" else "explicit arguments that are neither types nor proofs"
+    let why := if (e.splitOn "no argument").length > 1 then s!"; `$i` is the `i`-th of its {which}, from `$0`" else ""
+    throwError "smt: invalid SMT-LIB template for `{c}`: {e}{why}"
 
 /-! ## Inline equations -/
 
@@ -234,7 +253,7 @@ initialize registerBuiltinAttribute {
     `Smgmt/Theory.lean`)"
   add := fun decl stx kind => do
     let tmpl := stx[1].isStrLit?.getD ""
-    checkTemplate tmpl
+    (checkTemplate tmpl decl (sort := false)).run'
     smtTheoryExt.add (decl, .op decl tmpl) kind
 }
 
@@ -243,7 +262,7 @@ initialize registerBuiltinAttribute {
   descr := "translate this type constant to an SMT-LIB sort (template, see `Smgmt/Theory.lean`)"
   add := fun decl stx kind => do
     let tmpl := stx[1].isStrLit?.getD ""
-    checkTemplate tmpl
+    (checkTemplate tmpl decl (sort := true)).run'
     smtTheoryExt.add (decl, .sort decl tmpl) kind
 }
 
@@ -320,7 +339,7 @@ syntax (name := smtTheoryCmd) (docComment)? "smt_theory " ident (ppLine smtTheor
     if k == ``thySort || k == ``thyOp then
       let c ← resolve item[1]
       let some s := item[3].isStrLit? | throwErrorAt item[3] "smt_theory: expected a string"
-      liftCoreM <| checkTemplate s
+      liftTermElabM <| checkTemplate s c (sort := k == ``thySort)
       add (if k == ``thySort then .sort c s else .op c s)
     else if k == ``thyInline || k == ``thyAxiom || k == ``thyReplay then
       for id in item[1].getSepArgs do

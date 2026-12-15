@@ -47,7 +47,8 @@ example (a : Nat) (h : 0 < a) : 0 < double a := by smt only [double_pos]  -- onl
 
 * `smt` uses the goal, all hypotheses in the context, and the registered `@[smt]` lemmas that
   are relevant to the goal.
-* `smt [a, b, …]` adds lemmas, definitions (their equations are used) and proof terms.
+* `smt [a, b, …]` adds lemmas, definitions (their equations are used) and proof terms. A local
+  that is not a proof (`x : Nat`, `p : Prop`) is not a fact: `smt [x]` is an error.
 * `smt only [a, b, …]` uses the hypotheses and exactly the listed facts.
 
 When `smt` fails, it says why:

@@ -101,3 +101,92 @@ example (node value : Type) [Nonempty node] (W : node → value → Bool) (crash
     (hr : r0 < k) (hall : ∀ n, ¬crashed n = true ∨ cr n ≠ r0)
     (ha : ¬crashed a = true) (hb : ¬crashed b = true) : W a v = W b v := by
   smt
+
+/-! ## An existential in an uninterpreted context
+
+`F (∃ n, Q n)` with `F : Prop → Prop`: the existential is neither positive nor negative, and
+skolemising it in `h` and in the negated goal gave two unrelated skolems (`F (Q sk₁)`,
+`¬F (Q sk₀)`: satisfiable, "hypothesis `h` fails"). Such a skolem now keeps its specification
+`∀ y, Q y → Q sk` as a hypothesis (`skolemizeOne?`), which links it to the existential; the
+solver's instances of it are replayed like those of any hypothesis. (`_h2` puts an existential
+under a universal, so that `smt.normalizeFirst` takes the normalised problem first.) -/
+
+section
+set_option smt.pipeline "split"
+set_option smt.normalizeFirst true
+
+example (F : Prop → Prop) (Q : Nat → Prop)
+    (_h2 : ∀ x : Bool, ∃ y : Bool, y = x)
+    (h : F (∃ n : Nat, Q n)) : F (∃ n : Nat, Q n) := by smt
+
+set_option smt.reconstruction "instances" in
+example (F : Prop → Prop) (Q : Nat → Prop)
+    (_h2 : ∀ x : Bool, ∃ y : Bool, y = x)
+    (h : F (∃ n : Nat, Q n)) : F (∃ n : Nat, Q n) := by smt
+
+-- under a negation (the negation normal form makes it a `∀` under `F`: not skolemised)
+example (F : Prop → Prop) (Q : Nat → Prop)
+    (_h2 : ∀ x : Bool, ∃ y : Bool, y = x)
+    (h : F (¬ ∃ n : Nat, Q n)) : F (¬ ∃ n : Nat, Q n) := by smt
+
+-- two contexts
+example (F G : Prop → Prop) (Q : Nat → Prop)
+    (_h2 : ∀ x : Bool, ∃ y : Bool, y = x)
+    (h : F (∃ n : Nat, Q n)) (h' : G (∃ n : Nat, Q n)) :
+    F (∃ n : Nat, Q n) ∧ G (∃ n : Nat, Q n) := by smt
+
+-- an equation of propositions
+example (F : Prop → Prop) (Q : Nat → Prop) (R : Prop)
+    (_h2 : ∀ x : Bool, ∃ y : Bool, y = x)
+    (h : F (∃ n : Nat, Q n)) (he : (∃ n : Nat, Q n) = R) : F R := by smt
+
+-- nested existentials
+example (F : Prop → Prop) (P : Nat → Nat → Prop)
+    (_h2 : ∀ x : Bool, ∃ y : Bool, y = x)
+    (h : F (∃ n : Nat, ∃ m : Nat, P n m)) : F (∃ n : Nat, ∃ m : Nat, P n m) := by smt
+
+-- a skolem function (the existential depends on `x`), used at `a`
+example (F : Prop → Prop) (P : Nat → Nat → Prop) (a : Nat)
+    (_h2 : ∀ x : Bool, ∃ y : Bool, y = x)
+    (h : ∀ x : Nat, F (∃ n : Nat, P x n)) : F (∃ n : Nat, P a n) := by smt
+
+set_option smt.reconstruction "instances" in
+example (F : Prop → Prop) (P : Nat → Nat → Prop) (a : Nat)
+    (_h2 : ∀ x : Bool, ∃ y : Bool, y = x)
+    (h : ∀ x : Nat, F (∃ n : Nat, P x n)) : F (∃ n : Nat, P a n) := by smt
+end
+
+-- the default options
+example (F : Prop → Prop) (Q : Nat → Prop)
+    (_h2 : ∀ x : Bool, ∃ y : Bool, y = x)
+    (h : F (∃ n : Nat, Q n)) : F (∃ n : Nat, Q n) := by smt
+
+example (F : Prop → Prop) (P : Nat → Nat → Prop) (a : Nat)
+    (_h2 : ∀ x : Bool, ∃ y : Bool, y = x)
+    (h : ∀ x : Nat, F (∃ n : Nat, P x n)) : F (∃ n : Nat, P a n) := by smt
+
+-- the specification is added only for an existential that is not positive: an ordinary
+-- skolemisation (`∀ x, ∃ y, …`) gets none
+open Lean Meta Elab Tactic in
+/-- Normalise the hypotheses (`Smgmt.normalizeHyps`) and check whether a skolem specification
+(`_smt_skspec_i`) was added; the goal is left as it is. -/
+elab "expect_skolem_spec " b:ident : tactic => do
+  let want := b.getId == `true
+  let saved ← saveState
+  let some (g, _) ← Smgmt.normalizeHyps (← getMainGoal) | throwError "normalisation closed the goal"
+  let has ← g.withContext do
+    return (← getLCtx).any fun d => "_smt_skspec_".isPrefixOf d.userName.toString
+  saved.restore
+  unless has == want do throwError "skolem specification: expected {want}, got {has}"
+
+example (F : Prop → Prop) (Q : Nat → Prop) (_h : F (∃ n : Nat, Q n)) : True := by
+  expect_skolem_spec true
+  trivial
+
+example (P : Nat → Nat → Prop) (_h : ∀ x : Nat, ∃ n : Nat, P x n) : True := by
+  expect_skolem_spec false
+  trivial
+
+example (P : Nat → Nat → Prop) (c : Prop) (_h : ∀ x : Nat, c → (∃ n : Nat, P x n) ∨ c) : True := by
+  expect_skolem_spec false
+  trivial

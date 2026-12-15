@@ -38,7 +38,9 @@ splits it; 0: `smt.timeout`),
 `smt.clausify` (default true: split hypotheses into clauses and the goal at propositional `if`s,
 see step 0), `smt.matchEqns` (default true: `match` equations as facts, step 3),
 `smt.checkSorts` (sort-check the script before sending it, step 3), `smt.solverArgs` (extra solver
-command-line options, e.g. `"--finite-model-find"`), traces `trace.smgmt`,
+command-line options, e.g. `"--finite-model-find"`; options that make the solver print to
+standard output before its answer, such as `--print-success` or `--verbosity`, are not supported:
+the error shows what it printed), traces `trace.smgmt`,
 `trace.smgmt.script`, `trace.smgmt.reconstruct`, `trace.smgmt.normalize`, and `trace.smgmt.profile` (time per step: fact
 collection and monomorphisation, translation, solver, mapping instances back, each `grind` stage;
 with the environment variable `SMT_PROFILE_LOG=<file>`, also appended to that file as one JSON
@@ -295,7 +297,12 @@ The solver is an **untrusted oracle**. Nothing it says is believed. The instance
    an implication in a premise `(a → b) → c` as `a ∧ ¬b ∨ c`, `a → ∀ x, p x` as
    `∀ x, a → p x`, …), splitting of conjunctions, distribution of `∨` over a
    quantified `∧`, and skolemisation: `∃ y, p xs y` (nonempty range) becomes `p xs (skₖ xs)` for a
-   fresh local function `skₖ` (from `Classical.epsilon`, made opaque by `cases`). A type is
+   fresh local function `skₖ` (from `Classical.epsilon`, made opaque by `cases`). An existential
+   that is not only positive (`F (∃ n, Q n)` for `F : Prop → Prop`, under an `=` of Props) also
+   keeps the skolem's specification `∀ xs y, p xs y → p xs (skₖ xs)` as a hypothesis
+   (`_smt_skspec_k`): without it, the same existential in two hypotheses (or a hypothesis and
+   the negated goal) got two unrelated skolems, `F (Q sk₁)` and `¬F (Q sk₀)` were satisfiable,
+   and the normalised problem was not equisatisfiable (`Tests/Normalize.lean`). A type is
    nonempty by an instance or by a local of that type (Veil's `acceptor_inhabited : acceptor`);
    for the latter, a local instance `Nonempty α` is added while normalising, so that `simp` can
    also rewrite a `∀` in a premise, `(∀ a, P a) → C` ↦ `∃ a, P a → C`, which needs the instance.
@@ -341,7 +348,8 @@ The solver is an **untrusted oracle**. Nothing it says is believed. The instance
      type arguments of `HAdd α β γ` etc. are the same `Int`/`Nat`), `k ∣ b` for a numeral `k`. `Nat`
      is encoded as `Int` with `≥ 0` guards; truncated subtraction and `x/0 = 0` are encoded faithfully,
      as are `Int.fdiv`/`tdiv`/`fmod`/`tmod`/`ediv`/`emod`/`sign` (through SMT's Euclidean `div`).
-     `a == b` is `=` for every lawful `BEq` (`LawfulBEq α` is synthesised: `List Nat`'s).
+     `a == b` is `=` for every lawful `BEq` (`LawfulBEq α` is synthesised: `List Nat`'s, and
+     the standard instances of `Nat`/`Int`/`Bool`; a local unlawful `BEq Nat` is not `=`).
      `BitVec w` (numeral `w > 0`) is SMT `(_ BitVec w)`: literals (`5#8`, `(5 : BitVec 8)`, modulo
      `2 ^ w`), `+ - *`, negation, `&&& ||| ^^^ ~~~`, `/` (`x / 0 = 0`), `%`, shifts by a numeral,
      `<`/`≤` (unsigned), `BitVec.ult`/`ule`/`slt`/`sle`; solver constants (`#b01`) map back to
@@ -708,7 +716,9 @@ final, and an `unsat` path is unchanged: nothing is computed before the attempt 
   `= false`), the parts are evaluated one by one: a failing hypothesis, or the goal holding,
   means the solver's model is not a counterexample in Lean (it did not know a fact that holds in
   Lean: a lemma, a definition — `smt only []` makes `double` uninterpreted, and its model has
-  `double 0 = 5`). If it gets stuck, the reason is guessed: an `opaque` or axiom in the part, or
+  `double 0 = 5`). The negated target is recognised by its position among the parts, not by a
+  name: a user's hypothesis may be called `hneg` or `hng` (the preprocessing's own locals for
+  the negated goal have inaccessible names, so that `smt [hneg]` means the user's). If it gets stuck, the reason is guessed: an `opaque` or axiom in the part, or
   classical choice. A local type `α : Type` whose elements occur is then checked as `Fin n` (`n`
   the number of its elements in the model; `if`s of function values get `Fin`'s decidable
   equality); `α : Type u` as `ULift.{u} (Fin n)` (shown as `ULift.up 0`; the check is
@@ -816,7 +826,8 @@ functions uninterpreted symbols (`Std.HashMap K V`, `insert`, `m[k]?`).
 * *Handled automatically:* instance arguments that are propositions (`[EquivBEq α]
   [LawfulHashable α]`, so the `Std.HashMap` lemma library works as is) are discharged by instance
   synthesis (`[Nonempty α]` also from a local `x : α`); proof arguments are erased (`a[i]'h`, `xs.set i v h`, hypotheses `∀ j (h : j <
-  a.size), 0 ≤ a[j]`); type indices (`n` in `Fin.isLt : ∀ {n} (i : Fin n), ↑i < n`) are
+  a.size), 0 ≤ a[j]`); an equality of proofs (`h1 = h2`, `HEq h1 h2` of one proposition) is
+  `true` and `h1 ≠ h2` is `false`, by proof irrelevance; type indices (`n` in `Fin.isLt : ∀ {n} (i : Fin n), ↑i < n`) are
   instantiated like types; lambdas get β-axioms (`xs.filter (fun x => x > 0)`); arithmetic on
   literals is evaluated (`2 ^ 3`, `12 &&& 10`, shifts).
 * A given fact that cannot be used is reported: `warning: smt: the given fact … is not used: …`.
@@ -839,7 +850,9 @@ smt_theory memArrays                      -- a bundle; active when one of its co
   replay Mem.rd_wr                        -- rewrite rules for the replay (`simp only … at *`)
   replay_tactic (apply Mem.ext; intro j)  -- tried before `grind` (array extensionality)
 ```
-Value arguments are the explicit ones that are not types, instances or proofs. An application the
+Value arguments are the explicit ones that are not types, instances or proofs; a template may use
+any number of them, and a `$i` beyond them (beyond the explicit arguments of a sort) is rejected
+when the attribute is declared. An application the
 template does not fit is uninterpreted (`trace.smgmt` says why): an argument of another sort than
 its parameter's, or a template that is ill-sorted on the arguments or of another sort than the
 application, as far as the sort checker knows its symbols (core, arithmetic, arrays, sets), e.g.
@@ -862,7 +875,9 @@ proved facts to the problem (they are named and replayed like hypotheses):
 ```
 (`none` = not mine; with no constants after `@[smt_handler]` it is called on every term.) Sorts:
 `@[smt_sort_handler]` on a `SortHandler`. The original `@[smt_term_handler]` (`TermHandler`, gets
-only the term translator) still works (`Tests/ReplayDefs.lean`). Complete example: `bench/ExtHandlers.lean` (`Std.HashMap` ↦ SMT
+only the term translator) still works (`Tests/ReplayDefs.lean`). The three handler attributes
+respect `local`/`scoped` like the others (`attribute [local smt_handler c] h` ends with its
+section and is not exported; `Tests/HandlerScope.lean`). Complete example: `bench/ExtHandlers.lean` (`Std.HashMap` ↦ SMT
 arrays); the `h_*` preambles of `bench/ext_problems.lean` use levels 2 and 3.
 
 ## Layout

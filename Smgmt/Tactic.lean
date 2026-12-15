@@ -318,6 +318,9 @@ def elabFactArgs (args : Array Term) : TacticM (Array Name × Array Fact) := do
     if a.raw.isIdent then
       let id := a.raw.getId
       if let some ldecl := (← getLCtx).findFromUserName? id then
+        -- (a local that is not a proof is not a fact: `x : Nat`, `p : Prop`; as for other terms)
+        let ty ← instantiateMVars ldecl.type
+        unless ← isProp ty do throwErrorAt a "smt: expected a proof, got a term of type{indentExpr ty}"
         facts := facts.push { proof := ldecl.toExpr, type := ldecl.type, origin := .fvar ldecl.fvarId, forced := true }
         continue
       if let some n ← (try some <$> realizeGlobalConstNoOverloadWithInfo a catch _ => pure none) then
@@ -638,10 +641,11 @@ def preprocess (g : MVarId) : MetaM (Option MVarId) := do
   -- (`intros` may have introduced locals: work in the new goal's context)
   if (← g.withContext (isValueExists? goalTy)).isSome then
     if let some g' ← g.byContra? then
-      let (hng, g') ← g'.intro `hng
+      -- (inaccessible names: `smt [hneg]` must mean the user's `hneg`, not these)
+      let (hng, g') ← g'.intro (← mkFreshUserName `hng)
       let r ← g'.withContext do negExistsGoal goalTy (mkFVar hng)
       if let some (ty, prf) := r then
-        let (_, g'') ← g'.note `hneg prf ty
+        let (_, g'') ← g'.note (← mkFreshUserName `hneg) prf ty
         g := (← try g''.clear hng catch _ => pure g'')
       else g := g'
   -- existential hypotheses (and clauses of the hypotheses, `Smgmt/Preprocess.lean`)
@@ -669,7 +673,7 @@ def normalizeGoal (g : MVarId) (budgetMs : Nat := normalizeBudgetMs) :
   if !goalTy.isFalse && hasNestedQuant goalTy && !goalTy.hasMVar then
     let saved ← saveState
     if let some g' ← g.byContra? then
-      let (hng, g') ← g'.intro `hng
+      let (hng, g') ← g'.intro (← mkFreshUserName `hng)
       match ← g'.withContext (normalizeHyps g' (only := some hng) (budgetMs := budgetMs)) with
       | none => return none
       | some (g'', true) => g := g''; changed := true
@@ -1653,13 +1657,16 @@ def evalSmtMain (only : Bool) (args : Array Term) (solver : Solver) (g : MVarId)
     let solve (pArgs : Array String) (tl : Nat) : TacticM ((SolverResult × String) × Nat) := do
       let mut cfgs : Array (RaceCfg × String) := #[]
       let (c0, a0) ← solverCmd solver tl quantified (extra := pArgs) (user := userArgs) (memMB := mem)
-      cfgs := cfgs.push ({ cmd := c0, args := a0, script }, "")
+      cfgs := cfgs.push ({ cmd := c0, args := a0, script, userArgs := !userArgs.isEmpty }, "")
       if quantified && solver == .cvc5 && userArgs.contains fmf then
         let (c, a) ← solverCmd solver tl quantified (extra := pArgs) (user := noFmf) (memMB := mem)
-        cfgs := cfgs.push ({ cmd := c, args := a, script, delayMs := fmfStaggerMs }, s!"without {fmf}")
+        cfgs := cfgs.push ({ cmd := c, args := a, script, delayMs := fmfStaggerMs, userArgs := !noFmf.isEmpty },
+          s!"without {fmf}")
       if quantified && solver == .cvc5 && userArgs.contains eii then
         let (c, a) ← solverCmd solver tl quantified (extra := pArgs) (user := dfltArgs) (memMB := mem)
-        cfgs := cfgs.push ({ cmd := c, args := a, script, delayMs := defaultStaggerMs }, s!"without {fmf} and {eii}")
+        let cfg : RaceCfg :=
+          { cmd := c, args := a, script, delayMs := defaultStaggerMs, userArgs := !dfltArgs.isEmpty }
+        cfgs := cfgs.push (cfg, s!"without {fmf} and {eii}")
       if portfolio then
         let (c, a) ← solverCmd .z3 tl quantified (memMB := mem)
         let delayMs := min (smt.portfolioDelay.get opts) (tl / 2)

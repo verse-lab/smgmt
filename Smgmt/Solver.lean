@@ -223,6 +223,18 @@ def interpretOutput (out err : String) : Except String SolverResult :=
   if isMemoryError err then .ok { status := "unknown", raw := out, memOut := true }
   else parseResult out
 
+/-- The error for a solver whose first output is not an answer (`sat`, `unsat`, `unknown`, z3's
+`timeout`) or an s-expression (an error): options of `smt.solverArgs` that print to standard
+output, such as `--print-success` (`success` before the answer) or `--verbosity`, are not supported.
+Checked only when `smt.solverArgs` is given. -/
+def unexpectedOutput? (out : String) : Option String := do
+  let first ← ((out.splitOn "\n").map (·.trimAscii.toString)).find? (· != "")
+  let tok := (first.splitOn " ").head!
+  if first.startsWith "(" || ["sat", "unsat", "unknown", "timeout"].contains tok then none
+  let short := if first.length > 60 then (first.take 60).toString ++ "…" else first
+  return s!"smt: the solver printed `{short}` before its answer: options of `smt.solverArgs` that \
+    print to standard output (such as `--print-success` or `--verbosity`) are not supported"
+
 /-- Whether the computation with the cancellation token `tk?` has been cancelled (the token of
 `Core.Context`: the language server sets it when the command is to be re-elaborated). -/
 def isCancelled (tk? : Option IO.CancelToken) : BaseIO Bool :=
@@ -307,6 +319,8 @@ def runSolver (s : Solver) (timeoutMs : Nat) (script : String) (quantified : Boo
         runWithTimeout cmd (args.push path.toString) timeoutMs cancelTk?
       catch e => throw <| IO.userError s!"smt: could not run `{cmd}` ({e}). Is it installed and on PATH?"
     let elapsed := (← IO.monoMsNow) - t0
+    if !user.isEmpty && !p.cancelled then
+      if let some msg := unexpectedOutput? p.out then throw <| IO.userError msg
     if p.timedOut || p.cancelled then
       return { status := "unknown", raw := p.out, timedOut := p.timedOut }
     -- (the launcher could not execute the solver)

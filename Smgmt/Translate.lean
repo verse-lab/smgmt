@@ -239,12 +239,15 @@ def addFact (proof : Expr) : TransM Unit := do
 
 /-! ## Handler registration -/
 
-/-- `SmtHandler`s: (declaration, the constants it handles; empty = all terms). -/
+/-- `SmtHandler`s: (declaration, the constants it handles; empty = all terms). The handler
+registries are scoped extensions, like those of `@[smt]` and `@[smt_op]`: `attribute [local
+smt_handler c] h` ends with its section, `scoped` is active in its namespace and after `open`,
+and only global registrations are exported to importing files. -/
 initialize smtHandlerExt :
-    SimplePersistentEnvExtension (Name × Array Name) (Array (Name × Array Name)) ←
-  registerSimplePersistentEnvExtension {
-    addEntryFn := Array.push
-    addImportedFn := fun as => as.foldl (· ++ ·) #[]
+    SimpleScopedEnvExtension (Name × Array Name) (Array (Name × Array Name)) ←
+  registerSimpleScopedEnvExtension {
+    initial := #[]
+    addEntry := Array.push
   }
 
 syntax (name := smt_handler) "smt_handler" (ppSpace ident)* : attr
@@ -253,9 +256,9 @@ initialize registerBuiltinAttribute {
   name := `smt_handler
   descr := "register a `Smgmt.SmtHandler` (for applications of the given constants) used by the \
     `smt` tactic's translator"
-  add := fun decl stx _ => do
+  add := fun decl stx kind => do
     let cs ← stx[1].getArgs.mapM fun id => Elab.realizeGlobalConstNoOverloadWithInfo id
-    modifyEnv (smtHandlerExt.addEntry · (decl, cs))
+    smtHandlerExt.add (decl, cs) kind
 }
 
 /-- The `SmtHandler`s for applications of `c` (and those for all terms). -/
@@ -266,28 +269,34 @@ def getSmtHandlers (c : Option Name) : MetaM (Array SmtHandler) := do
       hs := hs.push (← unsafe evalConstCheck SmtHandler ``SmtHandler n)
   return hs
 
-initialize termHandlerExt : SimplePersistentEnvExtension Name (Array Name) ←
-  registerSimplePersistentEnvExtension {
-    addEntryFn := Array.push
-    addImportedFn := fun as => as.foldl (· ++ ·) #[]
+/-- `TermHandler`s (scoped, as `smtHandlerExt`). -/
+initialize termHandlerExt : SimpleScopedEnvExtension Name (Array Name) ←
+  registerSimpleScopedEnvExtension {
+    initial := #[]
+    addEntry := Array.push
   }
 
-initialize sortHandlerExt : SimplePersistentEnvExtension Name (Array Name) ←
-  registerSimplePersistentEnvExtension {
-    addEntryFn := Array.push
-    addImportedFn := fun as => as.foldl (· ++ ·) #[]
+/-- `SortHandler`s (scoped, as `smtHandlerExt`). -/
+initialize sortHandlerExt : SimpleScopedEnvExtension Name (Array Name) ←
+  registerSimpleScopedEnvExtension {
+    initial := #[]
+    addEntry := Array.push
   }
 
 initialize registerBuiltinAttribute {
   name := `smt_term_handler
   descr := "register a `Smgmt.TermHandler` used by the `smt` tactic's translator"
-  add := fun decl _ _ => modifyEnv (termHandlerExt.addEntry · decl)
+  add := fun decl stx kind => do
+    Attribute.Builtin.ensureNoArgs stx
+    termHandlerExt.add decl kind
 }
 
 initialize registerBuiltinAttribute {
   name := `smt_sort_handler
   descr := "register a `Smgmt.SortHandler` used by the `smt` tactic's translator"
-  add := fun decl _ _ => modifyEnv (sortHandlerExt.addEntry · decl)
+  add := fun decl stx kind => do
+    Attribute.Builtin.ensureNoArgs stx
+    sortHandlerExt.add decl kind
 }
 
 def getTermHandlers : MetaM (Array TermHandler) := do
@@ -1100,10 +1109,11 @@ def tdivS (a b : SExpr) : SExpr :=
       .list [.atom "ite", .list [.atom ">", b, .atom "0"], dv a b, neg (dv a (neg b))],
       .list [.atom "ite", .list [.atom ">", b, .atom "0"], neg (dv (neg a) b), dv (neg a) (neg b)]]]
 
-/-- `a == b` is `a = b`: for `Int`/`Nat`/`Bool`, and for every `BEq α` instance that is lawful
-(`LawfulBEq α`, e.g. `List Nat`'s; `grind` knows `beq_iff_eq` for those). -/
+/-- `a == b` is `a = b` for every `BEq α` instance that is lawful (`LawfulBEq α`: the standard
+ones of `Int`/`Nat`/`Bool`, `List Nat`'s; `grind` knows `beq_iff_eq` for those). Not for `Int`,
+`Nat` and `Bool` regardless of the instance: a user's `BEq Nat` instance need not be lawful
+(`⟨fun _ _ => false⟩`). -/
 def beqIsEq (α inst : Expr) : MetaM Bool := do
-  if (← isArithType α) || (← whnfR α).isConstOf ``Bool then return true
   if α.hasLooseBVars || inst.hasLooseBVars then return false
   try
     let u ← getLevel α
@@ -1920,8 +1930,15 @@ partial def builtinHandler : TermHandler := fun trans e => do
   | (``And, #[p, q]) | (``and, #[p, q]) => bin "and" p q
   | (``Or, #[p, q]) | (``or, #[p, q]) => bin "or" p q
   | (``Iff, #[p, q]) => bin "=" p q
-  | (``Eq, #[_, a, b]) => bin "=" a b
-  | (``Ne, #[_, a, b]) => return some (.list [.atom "not", .list [.atom "=", ← trans a, ← trans b]])
+  -- (an equality of proofs holds by proof irrelevance, definitionally: the proofs themselves,
+  -- e.g. `h : True`, are not translated)
+  | (``Eq, #[α, a, b]) => if ← isProp' α then return some (.atom "true") else bin "=" a b
+  | (``Ne, #[α, a, b]) =>
+    if ← isProp' α then return some (.atom "false")
+    return some (.list [.atom "not", .list [.atom "=", ← trans a, ← trans b]])
+  | (``HEq, #[α, _, β, _]) =>
+    -- (only of proofs of the same proposition, `HEq.rfl` up to proof irrelevance)
+    if α == β && (← isProp' α) then return some (.atom "true") else return none
   | (``decide, #[p, _]) => return some (← trans p)
   | (``id, #[_, a]) =>
     unless (← get).usedInlines.contains ``id_eq do
