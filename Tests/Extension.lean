@@ -139,6 +139,8 @@ attribute [smt_replay] MSet.mem_ins MSet.mem_empty
 
 example (s : MSet Int) (a b : Int) : MSet.mem a (MSet.ins b (MSet.ins a s)) := by smt
 example (a : Int) : ¬ MSet.mem a (MSet.empty : MSet Int) := by smt
+-- only the sort `(Set Int)`, no set operation: the logic must still include sets
+example (s t u : MSet Int) (h : s = t) (k : t = u) : s = u := by smt
 
 /-- A theory axiom: a proved lemma, sent whenever the theory is active (here: `Mem` occurs), and
 replayed like any other fact. (`smt_theory` extends an existing theory.) -/

@@ -57,3 +57,10 @@ theorem notProved (x : BitVec 8) : True := by
   trivial
 
 end SmgmtTests.BitVec
+
+/-! The SMT-LIB logic must include a theory whose SORT occurs, not only its operations: with only
+an equality over `(_ BitVec 2)` (or a literal), smgmt declared `QF_UFNIA`, and cvc5 refused the
+script ("… doesn't include THEORY_BV, but got a theory atom for that theory"). -/
+example (x y z : BitVec 2) (h : x = y) (k : y = z) : x = z := by smt
+example (x : BitVec 2) (h : x = 1) : x = 1 := by smt
+example (x y : BitVec 8) (f : BitVec 8 → Int) (h : x = y) : f x = f y := by smt
