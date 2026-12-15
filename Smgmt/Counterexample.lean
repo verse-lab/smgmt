@@ -31,11 +31,24 @@ cannot be interrupted. Where `decide` does not decide (no `Decidable` instance: 
 `Int`, an equality of functions), `grind` and `smgmt` try to prove `P`, or the negation of one of
 its parts (`proveParts`); the kernel type-checks the proof, as above.
 
-The check is made in the context of the preprocessed goal (`preprocess`, splits, normalisation):
-every preprocessing step keeps counterexamples (introduced binders are the goal's variables,
-destructured `∃`-hypotheses keep their witnesses, clauses are equivalent to their hypothesis, a
-split goal's hypotheses imply the original ones, an `∃`-goal `∃ x, B` is `False` with the
-hypothesis `∀ x, ¬ B`), so values that make the preprocessed goal false make the user's goal false.
+"Kernel-checked" is structural: the verdict is given only for a theorem whose type is the negation
+of the goal as the user stated it, closed over all its locals, `¬ ∀ x₁ … xₙ, goal` (`Claim`;
+`CexOrigin`: the goal at the tactic's entry, hypotheses and instance arguments as binders,
+`let`s zeta-reduced), that the kernel has type-checked (in a discarded environment, as above): a
+hypothetical proof of the goal is applied to a value of every local and to proofs of the
+hypotheses at the values, and the goal is refuted there (`validate`). With native evaluation, the
+proof of the decided parts is an axiom `decide P = true`, which the claim then uses. The values
+are the model's for the locals that the preprocessed goal (`preprocess`, splits, normalisation)
+has kept; its other locals (the witnesses of destructured `∃`-hypotheses, the binders of a split
+goal's branches, skolem functions) are not the user's: their values do not make the claim, the
+hypotheses and the goal of the user are checked at the values of the user's locals. A local that
+the solver did not see (it occurs in no hypothesis and not in the goal: `i : Fin n` in
+`(n : Nat) (i : Fin n) : n > 0`) still needs a value: one of its type, chosen so that the types
+of the later locals have values too (`defaultValues`: `n := 1` for `(n : Nat) (i : Fin n) (x :
+Nat) : x = 1`), shown marked "(not from the solver)"; or, if Lean proves its type empty at the
+model's values (`Fin 0` at the model's `n := 0`), the model is not a counterexample — the
+solver's sorts are never empty. A type empty only at chosen values is no verdict on the model:
+the counterexample is then not checked.
 -/
 namespace Smgmt
 open Lean Meta
@@ -477,6 +490,62 @@ inductive Verdict where
   | refuted (hyp : Option Name)
   /-- not checked, why -/
   | unchecked (why : MessageData)
+  /-- the values do not make the goal false in Lean: the local `x` has no value, its type `ty`
+  (at the values) has no element -/
+  | empty (x : Name) (ty : Expr)
+
+/-- The claim that the values refute the user's goal: the proposition `type`, `¬ ∀ x₁ … xₙ,
+goal` over the user's locals, and its proof from a proof of the conjunction of the parts (the
+instantiated hypotheses and the negated goal, `ofParts`). -/
+structure Claim where
+  type : Expr
+  ofParts : Expr → Expr
+
+/-- A name for a declaration of the check, not in the environment. -/
+def freshCheckName (base : Name) : MetaM Name := do
+  let env ← getEnv
+  let base := (env.asyncPrefix?.getD .anonymous) ++ base
+  let mut name := base
+  let mut i := 0
+  while env.contains name do
+    i := i + 1
+    name := base.appendIndexAfter i
+  return name
+
+/-- The axioms a kernel-checked proof of a check statement may use. -/
+def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
+
+/-- Let the kernel type-check the theorem `type := value` (`Environment.addDeclCore`, after the
+declarations `pre`: the axiom of a native evaluation) in the current environment, which is then
+discarded; the proof may use only `allowedAxioms` and `extraAxioms`. `none` if it is accepted,
+otherwise why not. The cancellation token of the context interrupts the kernel (then the interrupt
+is thrown). -/
+def kernelCheck (type value : Expr) (pre : Array Declaration := #[]) (extraAxioms : List Name := []) :
+    MetaM (Option MessageData) := do
+  let mut env ← getEnv
+  let tk? := (← readThe Core.Context).cancelTk?
+  let maxRec := maxRecDepth.get (← getOptions)
+  let maxRec : USize := if maxRec < USize.size then maxRec.toUSize else 0
+  let err (e : Kernel.Exception) : MetaM MessageData := do
+    match e with
+    | .interrupted => Core.checkInterrupted; throwInterruptException
+    | .deepRecursion => return m!"maximum recursion depth (`maxRecDepth`)"
+    | e => return e.toMessageData {}
+  for d in pre do
+    match env.addDeclCore 0 maxRec d tk? with
+    | .ok env' => env := env'
+    | .error e => return some (← err e)
+  let name ← freshCheckName `_smgmt_counterexample_claim
+  let lvls := (collectLevelParams (collectLevelParams {} type) value).params.toList
+  match env.addDeclCore 0 maxRec (.thmDecl { name, levelParams := lvls, type, value }) tk? with
+  | .ok env' =>
+    let axs ← withoutModifyingEnv do
+      setEnv env'
+      collectAxioms name
+    if let some a := axs.find? fun a => !allowedAxioms.contains a && !extraAxioms.contains a then
+      return some m!"the proof uses the axiom `{a}`"
+    return none
+  | .error e => return some (← err e)
 
 /-- How evaluating `decide p` ended. -/
 inductive Eval where
@@ -492,12 +561,7 @@ def kernelEval (p inst : Expr) : MetaM Eval := do
   let env ← getEnv
   let lvls := (collectLevelParams {} p).params.toList
   let d := mkApp2 (mkConst ``Decidable.decide) p inst
-  let base := (env.asyncPrefix?.getD .anonymous) ++ `_smgmt_counterexample_check
-  let mut name := base
-  let mut i := 0
-  while env.contains name do
-    i := i + 1
-    name := base.appendIndexAfter i
+  let name ← freshCheckName `_smgmt_counterexample_check
   let tk? := (← readThe Core.Context).cancelTk?
   let maxRec := maxRecDepth.get (← getOptions)
   let maxRec : USize := if maxRec < USize.size then maxRec.toUSize else 0
@@ -597,9 +661,24 @@ def partName (n? : Option Name) : MessageData := match n? with
   | some n => if isNegGoal n then m!"the goal" else m!"hypothesis `{hypName n}`"
   | none => m!"the goal"
 
+/-- The conjunction `p₁ ∧ (p₂ ∧ … pₙ)` of `ps` (not empty). -/
+def conj (ps : Array Expr) : Expr := ps.pop.foldr Lean.mkAnd ps.back!
+
+/-- The proofs of the conjuncts `ps` (not empty) from a proof `pf` of `conj ps`. -/
+def conjProjs (ps : Array Expr) (pf : Expr) : Array Expr := Id.run do
+  let mut out := #[]
+  let mut cur := pf
+  for i in [0:ps.size - 1] do
+    let rest := conj (ps.extract (i + 1) ps.size)
+    out := out.push (mkApp3 (mkConst ``And.left) ps[i]! rest cur)
+    cur := mkApp3 (mkConst ``And.right) ps[i]! rest cur
+  return out.push cur
+
 /-- Check by `decide` that the closed propositions `parts` (the instantiated hypotheses, by name,
-and the negated goal, `none`) all hold, by the kernel or natively; if not, which one fails. -/
-def decideParts (parts : Array (Option Name × Expr)) (native : Bool) : MetaM Verdict := do
+and the negated goal, `none`) all hold, by the kernel or natively, and then the claim (`claim`)
+from that proof (`decide`'s, or `decide +native`'s axiom); if not, which part fails. -/
+def decideParts (parts : Array (Option Name × Expr)) (native : Bool) (claim : Claim) :
+    MetaM Verdict := do
   let what := partName
   let eval (p i : Expr) : MetaM Eval := if native then nativeEval p i else kernelEval p i
   -- decidability
@@ -621,13 +700,36 @@ def decideParts (parts : Array (Option Name × Expr)) (native : Bool) : MetaM Ve
       if let .value false ← eval p i then return .refuted n?
     return .unchecked why
   let insts' := insts.filterMap id
-  let some (_, last) := parts.back? | return .confirmed native
-  let all := (parts.pop.foldr (fun (_, p) acc => Lean.mkAnd p acc) last)
+  if parts.isEmpty then return .unchecked m!"nothing to check"
+  let all := conj (parts.map (·.2))
   let some allInst ← (try synthInstance? (mkApp (mkConst ``Decidable) all) catch _ => pure none)
     | return .unchecked m!"no `Decidable` instance"
-  match ← eval all allInst with
-  | .value true => return .confirmed native
-  | r =>
+  -- the claim, from `decide all = true`: by `rfl` (the kernel evaluates it while checking the
+  -- claim), or by the axiom of a native evaluation (as `decide +native`)
+  let decideTrue := mkApp3 (mkConst ``Eq [1]) (mkConst ``Bool)
+    (mkApp2 (mkConst ``Decidable.decide) all allInst) (mkConst ``Bool.true)
+  let ofDecide (h : Expr) := mkApp3 (mkConst ``of_decide_eq_true) all allInst h
+  let claimRejected (why : MessageData) : Verdict :=
+    .unchecked m!"the kernel rejects the claim that the values refute the goal: {why}"
+  let mut r := Eval.stuck m!""
+  if native then r ← nativeEval all allInst
+  else
+    match ← kernelCheck claim.type (claim.ofParts (ofDecide
+        (mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``Bool.true)))) with
+    | none => return .confirmed false
+    | some why =>
+      r ← eval all allInst
+      if r matches .value true then return claimRejected why
+  match r with
+  | .value true =>
+    -- (native: `decide all = true` holds by native evaluation)
+    let ax ← freshCheckName `_smgmt_counterexample_native_ax
+    let axDecl := Declaration.axiomDecl
+      { name := ax, levelParams := [], type := decideTrue, isUnsafe := false }
+    match ← kernelCheck claim.type (claim.ofParts (ofDecide (mkConst ax))) #[axDecl] [ax] with
+    | none => return .confirmed true
+    | some why => return claimRejected why
+  | _ =>
     -- which part fails (or cannot be evaluated)
     let mut stuck : Option MessageData := none
     for (n?, p) in parts, i in insts' do
@@ -649,16 +751,15 @@ def decideParts (parts : Array (Option Name × Expr)) (native : Bool) : MetaM Ve
 /-- The tactics that may prove a check statement that `decide` does not decide, in order. -/
 def proofTactics : List String := ["grind", "smgmt"]
 
-/-- The axioms a kernel-checked proof of a check statement may use. -/
-def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
-
 /-- Prove the closed proposition `p` with the tactic `tac` (`proofTactics`) and let the kernel
-type-check the proof against `p` (`Environment.addDeclCore`, as `kernelEval`); the proof may use
-only the standard axioms (`allowedAxioms`: no `sorryAx`, no `Lean.ofReduceBool`). Everything the
+type-check the proof against `p` (`Environment.addDeclCore`, as `kernelEval`) — or, with `claim?`,
+the claim's proof from it against the claim; the proof may use only the standard axioms
+(`allowedAxioms`: no `sorryAx`, no `Lean.ofReduceBool`). Everything the
 tactic did — auxiliary declarations, which `Elab.async false` makes it check synchronously,
 messages, metavariables — is discarded. `smgmt` runs without counterexamples (no recursion),
 without trust, without dumping, with cvc5 and its default options, within `limitMs`. -/
-def proveByTactic (p : Expr) (tac : String) (limitMs : Nat) : MetaM Bool := do
+def proveByTactic (p : Expr) (tac : String) (limitMs : Nat) (claim? : Option Claim := none) :
+    MetaM Bool := do
   let saved ← saveState
   try
     tryCatchRuntimeEx (do
@@ -685,29 +786,13 @@ def proveByTactic (p : Expr) (tac : String) (limitMs : Nat) : MetaM Bool := do
         unless rest.isEmpty do return false
         let pf ← instantiateMVars g
         if pf.hasMVar || pf.hasSorry then return false
-        let env ← getEnv
-        let lvls := (collectLevelParams (collectLevelParams {} p) pf).params.toList
-        let base := (env.asyncPrefix?.getD .anonymous) ++ `_smgmt_counterexample_proof
-        let mut name := base
-        let mut i := 0
-        while env.contains name do
-          i := i + 1
-          name := base.appendIndexAfter i
-        let maxRec := maxRecDepth.get (← getOptions)
-        let maxRec : USize := if maxRec < USize.size then maxRec.toUSize else 0
-        let decl := Declaration.thmDecl { name, levelParams := lvls, type := p, value := pf }
-        match env.addDeclCore 0 maxRec decl (← readThe Core.Context).cancelTk? with
-        | .ok env' =>
-          let axs ← withoutModifyingEnv do
-            setEnv env'
-            collectAxioms name
-          if let some a := axs.find? (!allowedAxioms.contains ·) then
-            trace[smgmt.counterexample] "`{tac}`: the proof uses the axiom `{a}`"
-            return false
-          return true
-        | .error .interrupted => Core.checkInterrupted; throwInterruptException
-        | .error e =>
-          trace[smgmt.counterexample] "`{tac}`: the kernel rejects the proof: {e.toMessageData {}}"
+        let (type, value) := match claim? with
+          | some c => (c.type, c.ofParts pf)
+          | none => (p, pf)
+        match ← kernelCheck type value with
+        | none => return true
+        | some why =>
+          trace[smgmt.counterexample] "`{tac}`: the kernel rejects the proof: {why}"
           return false)
       fun ex => do
         if ex.isInterrupt then throw ex
@@ -720,9 +805,10 @@ of a part (a failing hypothesis, the goal holding), proved by kernel-checked tac
 (`proveByTactic`) before `deadline`. Each tactic in turn on each statement; an attempt gets an
 equal share of the time left for the attempts left (`smgmt` can answer `unknown` only at its time
 limit on the true statement, after a `sat` model of the false one). -/
-def proveParts (parts : Array (Option Name × Expr)) (deadline : Nat) : MetaM (Option Verdict) := do
-  let some (_, last) := parts.back? | return none
-  let all := (parts.pop.foldr (fun (_, p) acc => Lean.mkAnd p acc) last)
+def proveParts (parts : Array (Option Name × Expr)) (deadline : Nat) (claim : Claim) :
+    MetaM (Option Verdict) := do
+  if parts.isEmpty then return none
+  let all := conj (parts.map (·.2))
   -- (`none`: the conjunction; `some n?`: the negation of the part `n?`)
   let stmts : Array (Option (Option Name) × Expr) := #[(none, all)] ++ parts.map fun (n?, p) =>
     (some n?, if p.isAppOfArity ``Not 1 then p.appArg! else mkNot p)
@@ -733,7 +819,8 @@ def proveParts (parts : Array (Option Name × Expr)) (deadline : Nat) : MetaM (O
       if now + 50 ≥ deadline then return none
       let share := (deadline - now) / left
       left := left - 1
-      let ok ← withDeadline (now + share) (proveByTactic p tac share)
+      let ok ← withDeadline (now + share)
+        (proveByTactic p tac share (claim? := if what.isNone then some claim else none))
       match ok, what with
       | some true, none =>
         trace[smgmt.counterexample] "counterexample confirmed: `{tac}` proved the check statement"
@@ -747,11 +834,13 @@ def proveParts (parts : Array (Option Name × Expr)) (deadline : Nat) : MetaM (O
 
 /-- Check that the closed propositions `parts` (the instantiated hypotheses, by name, and the
 negated goal, `none`) all hold, by `decide` (`decideParts`) or, if it does not decide them, by
-kernel-checked proofs (`proveParts`, until `deadline`); if not, which one fails. -/
-def check (parts : Array (Option Name × Expr)) (native : Bool) (deadline : Nat) : MetaM Verdict := do
-  let v ← decideParts parts native
+kernel-checked proofs (`proveParts`, until `deadline`), and the claim from that proof; if not,
+which one fails. -/
+def check (parts : Array (Option Name × Expr)) (native : Bool) (deadline : Nat) (claim : Claim) :
+    MetaM Verdict := do
+  let v ← decideParts parts native claim
   let .unchecked why := v | return v
-  if let some v ← proveParts parts deadline then return v
+  if let some v ← proveParts parts deadline claim then return v
   return .unchecked why
 
 /-! ## The counterexample -/
@@ -908,12 +997,122 @@ def fnValue (c : VCtx) (f : FunSym) (ps : Array String) (body : SExpr) : M Expr 
     let v ← toVal c vars body resTy
     mkLambdaFVars xs v
 
-/-- Substitute the values `vals` for the locals of the goal (target `target`; the elements `es`
-are locals of the context), and check the instantiated hypotheses and negated goal (`check`). -/
-def validate (target : Expr) (vals : Array (FVarId × Except String Expr × SExpr))
+/-- A finite type of `n` elements in `Sort l` (the type of a local `α : Sort l`), and its `i`-th
+element: `Fin n` in `Type`, `ULift.{u} (Fin n)` in `Type u`, `PUnit.{u}` in `Sort u` if `n = 1`
+(`Sort u` may be `Prop`: no type of two elements). -/
+def standIn (l : Level) (n : Nat) : MetaM (Option (Expr × (Nat → MetaM Expr))) := do
+  let fin := mkApp (mkConst ``Fin) (mkNatLit n)
+  match l.normalize with
+  | .succ .zero => return some (fin, fun i => mkNumeral fin i)
+  | .succ l' =>
+    return some (mkApp (mkConst ``ULift [l', .zero]) fin,
+      fun i => return mkApp2 (mkConst ``ULift.up [l', .zero]) fin (← mkNumeral fin i))
+  | l' =>
+    if n == 1 then return some (mkConst ``PUnit [l'], fun _ => pure (mkConst ``PUnit.unit [l']))
+    return none
+
+/-- At most this many values are tried for a local the solver gave no value (`defaultValues`),
+if the type of a later such local depends on it. -/
+def maxDefaultCandidates : Nat := 8
+
+/-- At most this many alternative values are tried in all (`defaultValues`). -/
+def maxDefaultTries : Nat := 64
+
+/-- Values of the closed type `ty`, at most `max`, for a local of the goal that the check does
+not need a particular value of (it occurs in neither a hypothesis nor the goal at the values;
+the solver did not see it): a type of one element (`standIn`) for a type; else a synthesised
+instance (global instances only) for a class, `0`, `1`, `2`, `3`, `default`,
+`Classical.ofNonempty`. None: Lean has no value of `ty` at hand (it may be empty). -/
+def defaultCandidates (ty : Expr) (max : Nat) : MetaM (Array Expr) := do
+  let attempt (x : MetaM Expr) : MetaM (Option Expr) := do
+    try
+      let v ← x
+      -- (`mkAppOptM` may leave an instance it could not synthesise as a metavariable)
+      let v ← instantiateMVars v
+      if v.hasMVar then return none
+      return some v
+    catch ex =>
+      if ex.isInterrupt || ex.isRuntime then throw ex
+      return none
+  if let .sort l ← whnfR ty then
+    return ((← standIn l 1).map (·.1)).toArray
+  let mut out : Array Expr := #[]
+  let mut tries : Array (MetaM Expr) := #[]
+  if (← isClass? ty).isSome then
+    tries := tries.push do
+      let some i ← withLCtx (← getLCtx) #[] (synthInstance? ty) | throwError "no instance"
+      return i
+  tries := tries ++ (#[0, 1, 2, 3].map (mkNumeral ty ·))
+  tries := tries ++ #[mkAppOptM ``Inhabited.default #[ty, none],
+    mkAppOptM ``Classical.ofNonempty #[ty, none]]
+  for t in tries do
+    if out.size ≥ max then break
+    if let some v ← attempt t then
+      unless out.contains v do out := out.push v
+  return out
+
+/-- Values for the locals `ds` that the solver gave none (each `(local, its type with the
+`let`s zeta-reduced, whether a later one's type depends on it)`, in order) such that the type of
+each has a value (`defaultCandidates`) at the values of the earlier ones: depth-first, with
+backtracking over the values of the locals that a later type depends on (`maxDefaultCandidates`
+each, `maxDefaultTries` alternatives in all, counted in `tries`). `subst xs vs` substitutes the
+values `vs` for the locals `xs`. The values, or the index of the deepest local that got none. -/
+partial def defaultValues (subst : Array Expr → Array Expr → Expr → MetaM Expr)
+    (ds : Array (LocalDecl × Expr × Bool)) (xs vs : Array Expr) (tries : IO.Ref Nat)
+    (k : Nat := 0) : MetaM (Except Nat (Array Expr)) := do
+  let some (d, ty, branch) := ds[k]? | return .ok #[]
+  let ty ← subst xs vs ty
+  if ty.hasFVar || ty.hasMVar then return .error k
+  let cands ← defaultCandidates ty (if branch then maxDefaultCandidates else 1)
+  let mut deepest := k
+  for v in cands, i in List.range cands.size do
+    if i > 0 then
+      if (← tries.get) ≥ maxDefaultTries then break
+      tries.modify (· + 1)
+    match ← defaultValues subst ds (xs.push d.toExpr) (vs.push v) tries (k + 1) with
+    | .ok rest => return .ok (#[v] ++ rest)
+    | .error j => deepest := max deepest j
+  return .error deepest
+
+/-- A value of the user's local `id` in the check that is not the solver's: a value of its type
+(`defaultCandidates`), shown marked, or a synthesised instance of `inst?` (the instance argument's
+type at the values), shown as `[inst?] := val` if the hypotheses or the goal use it. -/
+structure Chosen where
+  id : FVarId
+  val : Expr
+  inst? : Option Expr := none
+
+/-- Is the closed type `ty` empty: a kernel-checked proof of `ty → False` (`nofun`, `decide`)
+before `deadline`? -/
+def isEmptyType (ty : Expr) (deadline : Nat) : MetaM Bool := do
+  let p ← mkArrow ty (mkConst ``False)
+  for tac in ["nofun", "decide"] do
+    let now ← IO.monoMsNow
+    if now + 50 ≥ deadline then return false
+    let ms := min 2000 (deadline - now)
+    if (← withDeadline (now + ms) (proveByTactic p tac ms)) == some true then return true
+  return false
+
+/-- Check that the values `vals` of the preprocessed goal's locals (the elements `es` are locals
+of the context; `extra`: further values, the finite stand-ins of abstract types and of their
+elements) refute the user's goal `o`: the claim `¬ ∀ x₁ … xₙ, goal` over all the user's locals
+(those of the context and those the target's binders introduce), proved by applying a
+hypothetical proof of the goal to a value of every local and proofs of the hypotheses at the
+values, and refuting the goal there (`check`). The values are the model's for the locals the
+preprocessed goal has kept (the same free variables), a synthesised instance, or, for a local
+that occurs in neither a hypothesis nor the goal at the values, a value of its type
+(`defaultValues`: such that the types of the later locals have values too). The values that
+are not the model's are returned, to be shown (`Chosen`). A local's type that is empty at the
+model's values (`Fin 0` for `n := 0`) makes the verdict `empty`; one that is empty only at the
+values chosen for other locals does not (they are not the model's): the counterexample is then
+not checked. Locals of the preprocessed goal that are not the user's
+(witnesses of destructured `∃`s, the binders of a split goal's branches, skolem functions) are
+not quantified over by the claim: their values serve only to substitute those of other values. -/
+def validate (o : CexOrigin) (vals : Array (FVarId × Except String Expr × SExpr))
     (es : Array (SExpr × FVarId × Name × Expr)) (native : Bool) (deadline : Nat)
-    (extra : Array (Expr × Expr) := #[]) : MetaM Verdict := do
-  let lctx ← getLCtx
+    (extra : Array (Expr × Expr) := #[]) : MetaM (Verdict × Array Chosen) := do
+  let lctx := es.foldl (fun l (_, id, n, ty) => l.mkLocalDecl id n ty) o.lctx
+  withLCtx lctx o.insts do
   let mut xs : Array Expr := extra.map (·.1)
   let mut vs : Array Expr := extra.map (·.2)
   let mut issues : Std.HashMap FVarId String := {}
@@ -921,15 +1120,9 @@ def validate (target : Expr) (vals : Array (FVarId × Except String Expr × SExp
     match v with
     | .ok e => xs := xs.push (mkFVar id); vs := vs.push e
     | .error why => issues := issues.insert id why
-  let subst (xs vs : Array Expr) (e : Expr) : MetaM Expr := do
-    let mut e ← instantiateMVars e
-    -- (a value can mention another local: a function value through another one)
-    for _ in [0:3] do
-      let e' := e.replaceFVars xs vs
-      if e' == e then break
-      e := e'
-    e ← Core.betaReduce e
-    -- (an `if` of a function value over an abstract type, now `Fin n`: a decidable condition)
+  -- (an `if` of a function value over an abstract type, now `Fin n`: a decidable condition; in the
+  -- values themselves too, so that the claim's instances are the parts')
+  let decIte (e : Expr) : MetaM Expr :=
     Meta.transform e (post := fun e => do
       if e.isAppOfArity ``ite 5 && (e.getArg! 2).isAppOf ``Classical.propDecidable then
         let c := e.getArg! 1
@@ -938,48 +1131,122 @@ def validate (target : Expr) (vals : Array (FVarId × Except String Expr × SExp
             let as := e.getAppArgs
             return .done (mkAppN e.getAppFn (as.set! 2 i))
       return .done e)
+  let subst (xs vs : Array Expr) (e : Expr) : MetaM Expr := do
+    let mut e ← instantiateMVars e
+    -- (a value can mention another local: a function value through another one)
+    for _ in [0:3] do
+      let e' := e.replaceFVars xs vs
+      if e' == e then break
+      e := e'
+    e ← Core.betaReduce e
+    decIte e
+  -- (`let`s and let-bound locals zeta-reduced)
+  let zeta (e : Expr) : MetaM Expr := do zetaReduce (← instantiateMVars e)
+  -- the user's locals (`let`s are zeta-reduced away), and whether each is a proof
+  let mut decls : Array (LocalDecl × Bool) := #[]
+  for id in o.ctx ++ o.intros do
+    let some d := lctx.find? id | return (.unchecked m!"a local of the goal is missing", #[])
+    if d.isLet || d.isImplementationDetail then continue
+    decls := decls.push (d, ← isProp d.type)
+  -- (the hypotheses and the goal before the substitution: the instance arguments they use are
+  -- shown)
+  let mut used : Array Expr := #[← zeta o.body]
+  for (d, isPf) in decls do
+    if isPf then used := used.push (← zeta d.type)
+  let isUsed (id : FVarId) : Bool := used.any (·.containsFVar id)
+  let mut chosen : Array Chosen := #[]
+  -- instance arguments of closed types: synthesised (from the global instances: the local ones
+  -- are the arguments themselves)
+  let mut missing : Array LocalDecl := #[]
+  for (d, isPf) in decls do
+    if isPf || xs.contains d.toExpr then continue
+    if d.binderInfo.isInstImplicit then
+      let ty ← subst xs vs (← zeta d.type)
+      if !ty.hasFVar && !ty.hasMVar then
+        if let some i ← (try withLCtx lctx #[] (synthInstance? ty) catch _ => pure none) then
+          xs := xs.push d.toExpr; vs := vs.push i
+          if isUsed d.fvarId then chosen := chosen.push { id := d.fvarId, val := i, inst? := ty }
+          continue
+    missing := missing.push d
   -- the parts: the hypotheses and the negated goal
   let mut parts : Array (Option Name × Expr) := #[]
-  let mut locals : Array LocalDecl := #[]
-  for d in lctx do
-    if d.isImplementationDetail || d.isLet then continue
-    if es.any (·.2.1 == d.fvarId) then continue
-    if ← isProp d.type then parts := parts.push (some d.userName, ← subst xs vs d.type)
-    else locals := locals.push d
-  parts := parts.push (none, mkNot (← subst xs vs target))
-  -- instance arguments of closed types: synthesised
-  for d in locals do
-    if !d.binderInfo.isInstImplicit || xs.contains d.toExpr then continue
-    let ty ← subst xs vs d.type
-    if ty.hasFVar || ty.hasMVar then continue
-    if let some i ← (try synthInstance? ty catch _ => pure none) then
-      parts := parts.map fun (n, p) => (n, p.replaceFVar d.toExpr i)
-      xs := xs.push d.toExpr; vs := vs.push i
+  for (d, isPf) in decls do
+    if isPf then parts := parts.push (some d.userName, ← subst xs vs (← zeta d.type))
+  parts := parts.push (none, mkNot (← subst xs vs (← zeta o.body)))
   -- what is left open
   let allParts := parts.map (·.2)
   let occurs (id : FVarId) : Bool := allParts.any (·.containsFVar id)
-  for d in locals do
-    unless occurs d.fvarId do continue
+  let mut pending : Array (LocalDecl × Expr × MessageData) := #[]
+  for d in missing do
     let ty ← whnfR d.type
-    if ty.isSort then return .unchecked m!"`{d.toExpr}` is an abstract type"
-    if let some why := issues[d.fvarId]? then
-      if why == "irrational" then return .unchecked m!"irrational value of `{d.toExpr}`"
-      if ty.isForall then
-        return .unchecked m!"the function `{d.toExpr}` has no value in Lean ({why})"
-      return .unchecked m!"the value of `{d.toExpr}` is not representable in Lean ({why})"
-    if ty.isForall then
-      return .unchecked m!"the function `{d.toExpr}` is uninterpreted (no value)"
-    return .unchecked m!"no value for `{d.toExpr}`"
+    let why : MessageData ← do
+      if ty.isSort then pure m!"`{d.toExpr}` is an abstract type"
+      else if let some why := issues[d.fvarId]? then
+        if why == "irrational" then pure m!"irrational value of `{d.toExpr}`"
+        else if ty.isForall then pure m!"the function `{d.toExpr}` has no value in Lean ({why})"
+        else pure m!"the value of `{d.toExpr}` is not representable in Lean ({why})"
+      else if ty.isForall then pure m!"the function `{d.toExpr}` is uninterpreted (no value)"
+      else pure m!"no value for `{d.toExpr}`"
+    if occurs d.fvarId then return (.unchecked why, #[])
+    -- (in no part: any value of its type, which must have one — the solver did not see the
+    -- local, and its sorts are never empty; if its type at the model's values has none and is
+    -- empty, the model is not a counterexample)
+    let zty ← zeta d.type
+    let ty ← subst xs vs zty
+    if !ty.hasFVar && !ty.hasMVar && (← defaultCandidates ty 1).isEmpty then
+      if ← isEmptyType ty deadline then return (.empty d.userName ty, #[])
+      return (.unchecked why, #[])
+    pending := pending.push (d, zty, why)
+  -- (the values of the others: such that the types of the later ones have values too)
+  let ds := pending.mapIdx fun i (d, ty, _) =>
+    (d, ty, pending.toList.drop (i + 1) |>.any (·.2.1.containsFVar d.fvarId))
+  match ← defaultValues subst ds xs vs (← IO.mkRef 0) with
+  | .error k => return (.unchecked (pending[k]?.map (·.2.2) |>.getD m!"no value"), #[])
+  | .ok dvs =>
+    for (d, ty, _) in ds, v in dvs do
+      if d.binderInfo.isInstImplicit then
+        if isUsed d.fvarId then
+          chosen := chosen.push { id := d.fvarId, val := v, inst? := ← subst xs vs ty }
+      else chosen := chosen.push { id := d.fvarId, val := v }
+      xs := xs.push d.toExpr; vs := vs.push v
+  -- the values of the user's locals (proofs: from the parts' proof, `Claim.ofParts`)
+  let mut args : Array Expr := #[]
+  for (d, isPf) in decls do
+    unless isPf do args := args.push (← decIte (← subst xs vs d.toExpr))
   for (_, id, _, ty) in es do
-    if occurs id then return .unchecked m!"value of an abstract type `{ty}`"
-  if allParts.any (·.hasFVar) then return .unchecked m!"a local without a value"
-  if allParts.any (·.hasMVar) then return .unchecked m!"metavariables"
-  for p in allParts do
+    if occurs id || args.any (·.containsFVar id) then
+      return (.unchecked m!"value of an abstract type `{ty}`", chosen)
+  if allParts.any (·.hasFVar) || args.any (·.hasFVar) then
+    return (.unchecked m!"a local without a value", chosen)
+  if allParts.any (·.hasMVar) || args.any (·.hasMVar) then
+    return (.unchecked m!"metavariables", chosen)
+  for p in allParts ++ args do
     try Meta.check p
     catch ex =>
       if ex.isInterrupt || ex.isRuntime then throw ex
-      return .unchecked m!"the values do not type-check: {ex.toMessageData}"
-  check parts native deadline
+      return (.unchecked m!"the values do not type-check: {ex.toMessageData}", chosen)
+  -- the claim: `¬ ∀ x₁ … xₙ, goal` over the user's locals (`let`s zeta-reduced), proved by
+  -- `fun h => hng (h v₁ … vₙ)` (a proof for a hypothesis, `hng` for the negated goal)
+  let goal ← zeta (← mkForallFVars (o.ctx.map mkFVar) (← instantiateMVars o.target))
+  if goal.hasFVar then return (.unchecked m!"the goal depends on a local that is not its own", chosen)
+  if goal.hasMVar then return (.unchecked m!"metavariables", chosen)
+  let kinds := decls.map (·.2)
+  let claim : Claim := {
+    type := mkNot goal
+    ofParts := fun pf => Id.run do
+      let pfs := conjProjs allParts pf
+      let mut as := #[]
+      let mut i := 0
+      let mut j := 0
+      for isPf in kinds do
+        if isPf then
+          as := as.push pfs[i]!
+          i := i + 1
+        else
+          as := as.push args[j]!
+          j := j + 1
+      return .lam `h goal (mkApp pfs.back! (mkAppN (.bvar 0) as)) .default }
+  return (← check parts native deadline claim, chosen)
 
 /-- The constructors and fields of the elements of datatype sorts that the model gives
 (`Plan.shapeQs`). -/
@@ -1001,24 +1268,10 @@ def shapes (p : Plan) (model : Model) (st : TransState) : Std.HashMap SExpr (Str
     out := out.insert v (ctor, fields)
   return out
 
-/-- A finite type of `n` elements in `Sort l` (the type of a local `α : Sort l`), and its `i`-th
-element: `Fin n` in `Type`, `ULift.{u} (Fin n)` in `Type u`, `PUnit.{u}` in `Sort u` if `n = 1`
-(`Sort u` may be `Prop`: no type of two elements). -/
-def standIn (l : Level) (n : Nat) : MetaM (Option (Expr × (Nat → MetaM Expr))) := do
-  let fin := mkApp (mkConst ``Fin) (mkNatLit n)
-  match l.normalize with
-  | .succ .zero => return some (fin, fun i => mkNumeral fin i)
-  | .succ l' =>
-    return some (mkApp (mkConst ``ULift [l', .zero]) fin,
-      fun i => return mkApp2 (mkConst ``ULift.up [l', .zero]) fin (← mkNumeral fin i))
-  | l' =>
-    if n == 1 then return some (mkConst ``PUnit [l'], fun _ => pure (mkConst ``PUnit.unit [l']))
-    return none
-
 /-- The message: the values of the goal's variables (`p`, `model`), checked (`validate`) within
-`timeoutMs`. -/
+`timeoutMs` against the user's goal `o?`. -/
 def report (g : MVarId) (st : TransState) (p : Plan) (model : Model) (timeoutMs : Nat)
-    (native : Bool) : MetaM (Verdict × MessageData) := g.withContext do
+    (native : Bool) (o? : Option CexOrigin) : MetaM (Verdict × MessageData) := g.withContext do
   let env ← getEnv
   let isCtor (e : Expr) : Bool := match e.getAppFn with
     | .const c _ => env.isConstructor c
@@ -1087,7 +1340,6 @@ def report (g : MVarId) (st : TransState) (p : Plan) (model : Model) (timeoutMs 
     vals.any (fun (_, v, _) => match v with | .ok e => e.containsFVar id | _ => false) ||
     shown.any (fun (_, v, _) => match v with | .ok e => e.containsFVar id | _ => false)
   let es := es.filter fun (_, id, _, _) => used id
-  let target ← g.getType
   do
     -- the abstract types (locals `α : Type u`) whose elements occur: a finite stand-in for them
     -- (`standIn`) is a counterexample too, if the check confirms it (the goal is universally
@@ -1106,18 +1358,22 @@ def report (g : MVarId) (st : TransState) (p : Plan) (model : Model) (timeoutMs 
     -- (the tactics' deadline: shortly before the check's own, so that their time limit is not
     -- the check's)
     let deadline := t0 + timeoutMs - min 100 (timeoutMs / 10)
-    let (verdict, fin) ← match ← withDeadline (t0 + timeoutMs) (withIsolatedHeartbeats <|
+    let (verdict, fin, defaults) ← match ← withDeadline (t0 + timeoutMs) (withIsolatedHeartbeats <|
         withTheReader Core.Context (fun c => { c with maxHeartbeats := 0 }) <| withoutModifyingEnv do
           -- (the `Decidable` instances of quantifiers over the stand-ins, `Smgmt/CexDefs.lean`:
           -- scoped, active only here)
           activateScoped `Smgmt.Cex
-          let v ← validate target vals es native deadline
-          if !(v matches .unchecked _) || finCand.isEmpty then return (v, #[])
-          match ← validate target vals es native deadline (extra := finCand) with
-          | v'@(.confirmed _) => return (v', finCand)
-          | _ => return (v, #[])) with
+          let some o := o? | return (.unchecked m!"the user's goal is not known", #[], #[])
+          let (v, dflt) ← validate o vals es native deadline
+          if !(v matches .unchecked _) || finCand.isEmpty then return (v, #[], dflt)
+          match ← validate o vals es native deadline (extra := finCand) with
+          | (v'@(.confirmed _), dflt') => return (v', finCand, dflt')
+          | _ => return (v, #[], dflt)) with
       | some v => pure v
-      | none => pure (.unchecked m!"time limit ({msStr timeoutMs}, `smt.counterexampleTimeout`)", #[])
+      | none => pure (.unchecked m!"time limit ({msStr timeoutMs}, `smt.counterexampleTimeout`)", #[], #[])
+    -- (the values chosen for the locals the solver did not see, and the instances the hypotheses
+    -- and the goal use: shown with a verdict)
+    let defaults := if verdict matches .unchecked _ then #[] else defaults
     -- (`ULift.up 0` rather than `{ down := 0 }`)
     let showVal (e : Expr) : MetaM MessageData := do
       if (e.find? (·.isConstOf ``ULift.up)).isSome then
@@ -1127,15 +1383,31 @@ def report (g : MVarId) (st : TransState) (p : Plan) (model : Model) (timeoutMs 
       match v with
       | .ok e => return m!"\n  {x} := {← showVal (e.replaceFVars (fin.map (·.1)) (fin.map (·.2)))}"
       | .error _ => return m!"\n  {x} := {s}"
+    -- (a value that is not the model's: marked; a synthesised instance as `[C α] := inst`)
+    let chosenLine (x : MessageData) (c : Chosen) : MetaM MessageData := do
+      match c.inst? with
+      | some ty => return m!"\n  [{ty}] := {← showVal c.val}"
+      | none => return m!"\n  {x} := {← showVal c.val}  (not from the solver)"
     let mut body : MessageData := m!""
     let mut nVals := 0
     for d in ← getLCtx do
       if d.type.isSort then
         if let some (_, t) := fin.find? (·.1 == d.toExpr) then
           body := body ++ m!"\n  {d.toExpr} := {t}"
-      if let some (_, v, s) := vals.find? (·.1 == d.fvarId) then
+      -- (the value checked: a chosen one, if the model's was not used)
+      if let some c := defaults.find? (·.id == d.fvarId) then
+        nVals := nVals + 1
+        if nVals ≤ maxValuesShown then body := body ++ (← chosenLine d.toExpr c)
+      else if let some (_, v, s) := vals.find? (·.1 == d.fvarId) then
         nVals := nVals + 1
         if nVals ≤ maxValuesShown then body := body ++ (← line d.toExpr v s)
+    -- (the values of the user's locals that the preprocessed goal does not have)
+    if let some o := o? then
+      for c in defaults do
+        if (← getLCtx).contains c.id then continue
+        let some d := o.lctx.find? c.id | continue
+        nVals := nVals + 1
+        if nVals ≤ maxValuesShown then body := body ++ (← chosenLine (hypName d.userName) c)
     if nVals > maxValuesShown then body := body ++ m!"\n  … ({nVals - maxValuesShown} more)"
     let es := es.filter fun (_, id, _, _) => !fin.any (·.1 == mkFVar id)
     unless es.isEmpty do
@@ -1158,6 +1430,9 @@ def report (g : MVarId) (st : TransState) (p : Plan) (model : Model) (timeoutMs 
         m!"smt: the goal is false: counterexample checked by native evaluation (trusts the \
           compiler){body}"
       | .unchecked why => m!"smt: the solver found a counterexample, not checked: {why}{body}{assumed}"
+      | .empty x ty =>
+        m!"smt: the solver's model is not a counterexample in Lean: `{hypName x} : {ty}` has no \
+          element{body}{assumed}"
       | .refuted h? =>
         let what := match h? with
           | some h => if isNegGoal h then m!"the goal holds at" else m!"hypothesis `{hypName h}` fails at"
@@ -1192,11 +1467,13 @@ where
 
 end Cex
 
-/-- The counterexample message for goal `g` after the solver's final `sat` on the problem `st`:
+/-- The counterexample message for goal `g` (a preprocessed goal of the user's goal `origin?`)
+after the solver's final `sat` on the problem `st`:
 `render terms` is the model query asking for the values of `terms`, `run script` runs it. With
 the message, the verdict of the check (`none`: no model). `accept`: the answers with a model
 (`sat`; also `unknown` for a candidate model, `smt.counterexampleUnknownTimeout`). -/
-def counterexampleMessage (g : MVarId) (st : TransState) (render : Array SExpr → String)
+def counterexampleMessage (g : MVarId) (st : TransState) (origin? : Option CexOrigin)
+    (render : Array SExpr → String)
     (run : String → MetaM SolverResult) (accept : String → Bool := (· == "sat")) :
     MetaM (Option Cex.Verdict × MessageData) := do
   let opts ← getOptions
@@ -1213,7 +1490,7 @@ def counterexampleMessage (g : MVarId) (st : TransState) (render : Array SExpr �
   if model.values.size != p.terms.size then
     return noModel m!"cannot read the model's values"
   let (v, msg) ← Cex.report g st p model (smt.counterexampleTimeout.get opts)
-    (smt.counterexampleNative.get opts)
+    (smt.counterexampleNative.get opts) origin?
   return (some v, msg)
 
 end Smgmt

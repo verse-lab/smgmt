@@ -16,8 +16,10 @@ This repository includes benchmark problems and test goals derived from third-pa
   under the Apache License, Version 2.0. Adapted in bench/xeval_problems.lean.
 
 * Verification conditions from the examples of Veil (https://github.com/verse-lab/veil),
-  licensed under the Apache License, Version 2.0. Extracted in bench/veil*/, Tests/ProofInstancesGround.lean and
-  Tests/ProofReconBridge.lean.
+  licensed under the Apache License, Version 2.0. Extracted in bench/veil*/, and, in original or
+  reduced form, in tests under Tests/ that name the Veil example they come from (e.g.
+  Tests/ProofReconBridge.lean, Tests/ProofReconDupSteps.lean, Tests/ProofReconScopeSkolem.lean,
+  Tests/VeilMainRecon.lean).
   bench/veil/repros/10s/R4_fmf_card_literal_aws.smt2 is from Veil's AWS example, ported from
   the TLA+ specification AwsDNSRace.tla (https://github.com/muratdem/TLA-seminar),
   Copyright (c) 2024 Murat Demirbas, licensed under the MIT License.

@@ -33,6 +33,23 @@ register_option smt.budget : Nat := {
 /-- Below this many milliseconds of remaining budget, a phase is not started. -/
 def minPhaseMs : Nat := 50
 
+/-- The goal as the user stated it, at the tactic's entry: what a counterexample must refute
+(`Smgmt/Counterexample.lean`). Its binders are introduced once, at the entry (`intros`), so that
+they are locals of every preprocessed goal: `ctx` and then `intros` are the locals the claim
+`¬ ∀ ctx, target` quantifies over (the target being `∀ intros, body`). -/
+structure CexOrigin where
+  /-- the local context after `intros` (the user's locals, then the introduced ones) -/
+  lctx : LocalContext
+  insts : LocalInstances
+  /-- the user's locals (not implementation details), in order -/
+  ctx : Array FVarId
+  /-- the user's target (before `intros`) -/
+  target : Expr
+  /-- the locals introduced from the target's binders, in order -/
+  intros : Array FVarId
+  /-- the target after `intros` -/
+  body : Expr
+
 /-- The time budget of one `smt` call. -/
 structure Budget where
   /-- start (`IO.monoMsNow`) -/
@@ -86,6 +103,8 @@ structure Budget where
   search for a candidate counterexample, run only if the call fails with that message
   (`smt.counterexampleUnknownTimeout`) -/
   unknownRef : IO.Ref (Option (String × MetaM (Option MessageData)))
+  /-- the goal as the user stated it (`evalSmtCore`), for counterexamples -/
+  origin : Option CexOrigin := none
 
 namespace Budget
 

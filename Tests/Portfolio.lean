@@ -47,3 +47,18 @@ example (x : Int) : x % 3 ≤ 2 * x % 3 → 4 * x % 3 ≤ 2 * x % 3 := by smt
   let out := match SExpr.parseAll "unsat ((proof ((_ quant-inst U!val!0) (or (not (forall ((x!0 U)) (! (p x!0) :qid H0))) (p U!val!0)))))" with
     | .ok s => s | _ => #[]
   z3ProofInstances fb out == #[("H0", #[#[.atom "@z3_U!val!0"]])]
+
+/-! z3 as the solver (`smt.solver "z3"`): its answer has no instances either, but only the
+portfolio's z3 answers were replayed from z3's proof of the unsat core; z3's own were replayed
+with no instance at all (`grind` E-matching on the core), and every goal below failed ("the
+solver proved the goal, but reconstruction failed"). -/
+section
+set_option smt.solver "z3"
+example (c : Int) (h : ∀ y, c = y) : False := by smt
+example (f : Int → Int) (h : ∀ x y, f x ≠ y) : False := by smt
+example (f : Int → Int) (h : ∀ x y, f x = y) : False := by smt
+example {α : Type} [Nonempty α] (f : Int → α) (a b : α) (hab : a ≠ b) (h : ∀ x (y : α), f x = y) :
+    False := by smt
+example (f : Int → Int) (q : Int → Prop) (hq : ∀ x, ¬ q x) (h : ∀ x y, f x = y → q x) : False := by
+  smt
+end

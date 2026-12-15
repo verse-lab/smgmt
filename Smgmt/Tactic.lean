@@ -260,6 +260,10 @@ register_option smt.proofStepTimeout : Nat := {
     (`smt.reconstruction`)"
 }
 
+/-- cvc5's options (with `--produce-proofs`) for an elaborated proof, not printed: its
+instantiations include those of the rewriter's proofs (`--dump-instantiations`). -/
+def elaborateArgs : Array String := #["--check-proofs", "--proof-check=none"]
+
 /-- cvc5's options for a proof certificate (CPC, every step with its conclusion). -/
 def certArgs : Array String :=
   #["--produce-proofs", "--dump-proofs", "--proof-format-mode=cpc", "--proof-print-conclusion"]
@@ -297,11 +301,14 @@ structure NamedFact where
   name : String
   fact : Fact
 
-private def factName (i : Nat) (o : Origin) : MetaM String := do
+/-- The label (and `:qid`) of the `i`-th fact, a symbol of the registry (`freshName`): a label
+shares the namespace of the declared symbols, so a local `H0_h` clashed with the label of the
+hypothesis `h` (verse-lab/smgmt#3). -/
+private def factName (i : Nat) (o : Origin) : TransM String := do
   match o with
-  | .const n => return sanitizeSymbol s!"L{i}_{n}"
-  | .fvar id => return sanitizeSymbol s!"H{i}_{(← id.getDecl).userName.eraseMacroScopes}"
-  | .term _ => return s!"T{i}"
+  | .const n => freshName s!"L{i}_{n}"
+  | .fvar id => freshName s!"H{i}_{(← id.getDecl).userName.eraseMacroScopes}"
+  | .term _ => freshName s!"T{i}"
 
 /-- Elaborate the user-supplied fact list. Returns global names and local facts. -/
 def elabFactArgs (args : Array Term) : TacticM (Array Name × Array Fact) := do
@@ -375,8 +382,10 @@ def buildProblem (goalTy : Expr) (facts : Array Fact) (userGiven : Fact → Bool
       goalDone := true
       unless goalTy.isFalse do
         let g ← trans goalTy
+        let gn ← freshName "goal"
+        modify fun st => { st with goalName := gn }
         asserts := asserts.push (.list [.atom "assert",
-          .list [.atom "!", .list [.atom "not", g], .atom ":named", .atom "goal"]])
+          .list [.atom "!", .list [.atom "not", g], .atom ":named", .atom gn]])
     else
       -- facts added by handlers during the translation, and extensionality of lambdas
       discard addExtFacts
@@ -800,8 +809,10 @@ partial def epsilonTerms (es : Array Expr) : Array Expr := Id.run do
   return out
 
 /-- `s` with its quantified subformulas replaced by propositional atoms, the same formula by the
-same atom (`m`: formula ↦ atom). -/
-partial def abstractSmtQuants (s : SExpr) : StateM (Std.HashMap SExpr String) SExpr := do
+same atom (`m`: formula ↦ atom). The atoms are new symbols (`freshSymbol`; the state's set: the
+symbols of the script). -/
+partial def abstractSmtQuants (s : SExpr) :
+    StateM (Std.HashMap SExpr String × Std.HashSet String) SExpr := do
   match s with
   | .atom _ => return s
   | .list [.atom "not", .list [.atom "not", x]] => abstractSmtQuants x
@@ -811,9 +822,10 @@ partial def abstractSmtQuants (s : SExpr) : StateM (Std.HashMap SExpr String) SE
   | .list (.atom q :: _) =>
     if q == "forall" then
       let k := canon s
-      if let some a := (← get)[k]? then return .atom a
-      let a := s!"_smt_qa{(← get).size}"
-      modify (·.insert k a)
+      let (m, used) ← get
+      if let some a := m[k]? then return .atom a
+      let a := freshSymbol used s!"_smt_qa{m.size}"
+      set (m.insert k a, used.insert a)
       return .atom a
     return .list (← (match s with | .list xs => xs | _ => []).mapM abstractSmtQuants)
   | .list xs => return .list (← xs.mapM abstractSmtQuants)
@@ -856,7 +868,7 @@ def abstractedUnsatCore (bud : Budget) (solver : Solver) (g : MVarId) (extra : A
     let facts := hyps.map fun (id, ty) => ({ proof := mkFVar id, type := gen ty, origin := .fvar id } : Fact)
     try
       let ((named, asserts), st) ← (buildProblem (gen goalTy) facts).run {}
-      let (asserts, qs) := (asserts.mapM abstractSmtQuants).run {}
+      let (asserts, (qs, _)) := (asserts.mapM abstractSmtQuants).run ({}, st.usedNames)
       let qdecls := qs.toArray.map fun (_, a) => SExpr.list [.atom "declare-fun", .atom a, .list [], .atom "Bool"]
       let st := { st with decls := st.decls ++ qdecls }
       let some (ms, _) ← bud.replayLimit limitMs | return none
@@ -1361,7 +1373,7 @@ instantiation many useless ones: replaying only the needed ones keeps `grind`'s 
 -/
 def groundCheck (solver : Solver) (st : TransState) (fb : FactBinders) (asserts : Array SExpr)
     (res : SolverResult) (timeoutMs : Nat) (userArgs : Array String) : MetaM GroundCheck := do
-  let (decls, gasserts, names) := fb.groundProblem asserts res.insts
+  let (decls, gasserts, names) := fb.groundProblem st.usedNames asserts res.insts
   -- (range axioms of `Nat`-valued symbols as ground instances: `groundRangeAxioms`)
   let st' := { st with decls := st.decls ++ decls,
                        auxAsserts := groundRangeAxioms fb.declared st.auxAsserts gasserts }
@@ -1703,7 +1715,9 @@ def evalSmtMain (only : Bool) (args : Array Term) (solver : Solver) (g : MVarId)
     let pArgs := if proofs && !retry then proofArgs else #[]
     if res.status == "error" then throwError res.raw
     trace[smgmt] "solver{if winner.isEmpty then "" else s!" ({winner})"}: {res.status}{if res.memOut then " (out of memory)" else ""}, core: {res.core}{if res.fromProof then s!", {res.insts.foldl (· + ·.2.size) 0} instances in its proof" else ""}"
-    let fromZ3 := winner == "z3"
+    -- (a z3 answer: the portfolio's, or z3 as the solver, `smt.solver "z3"`, whose answer has no
+    -- instances either and is replayed from z3's proof of the core likewise)
+    let fromZ3 := winner == "z3" || solver == .z3
     -- (the later calls with the winner's options. With the user's `--finite-model-find` instead,
     -- the ground check answers `sat` instead of `unknown` on 17 of 159 ground problems of 20
     -- Veil VCs, and in 15–130 ms instead of running into its time limit on two; but a `sat`
@@ -1970,6 +1984,33 @@ def evalSmtMain (only : Bool) (args : Array Term) (solver : Solver) (g : MVarId)
       let sk' := skolems res'
       let (res', _, gc') ← check res'
       return some (← replay res' gc' sk')
+    -- cvc5's rewriter can refute a fact with an instantiation of its own, which only the
+    -- elaborated proof shows: `∀ x y, f x = y` is split into `∀ x, ∀ y, y = f x`, and the inner
+    -- quantifier is false at `y := f x - 1` (variable elimination); without that rewrite cvc5
+    -- answers `unknown` (it tries `y := 0` only). The answer with the proof elaborated
+    -- (`--check-proofs`, not checked) reports these instances (mapped back by `forFacts`, the
+    -- free `x` at an arbitrary element), unless the first answer came with a certificate
+    -- (`wantProof`: elaborated already). Tests/QuantifiedInstance.lean.
+    let elaborated : TacticM (Option (Option Bool)) := do
+      unless cvc5q && !fromZ3 && !wantProof && !pArgs.isEmpty do return none
+      let some (eMs, _) ← bud.limit reaskMs | return none
+      let eArgs := pArgs ++ elaborateArgs
+      let r ← profiled plog s!"{pfx}solver, instances of the elaborated proof ({eMs}ms limit)" <|
+        try do
+          let ((r, _), _) ← bud.cached s!"{repr solver} {eArgs} {userArgs}\n{script}"
+            (return (← runSolverM solver eMs script quantified eArgs userArgs, ""))
+          pure { r with fromProof := true }
+        catch ex => do trace[smgmt] "solver failed: {ex.toMessageData}"; pure { status := "unknown" }
+      trace[smgmt] "solver (elaborated proof): {r.status}, core: {r.core}, {r.insts.foldl (fun n x => n + x.2.size) (0 : Nat)} instances"
+      if r.status != "unsat" then return none
+      let (r, _, gc) ← check r
+      return some (← replay r gc (skolems r))
+    -- the re-ask, then (if it gave no replayed or deferred answer) the elaborated proof's instances
+    let reask : TacticM (Option (Option Bool)) := do
+      match ← reask with
+      | some (some true) => return some (some true)
+      | some none => return some none
+      | r => return (← elaborated).orElse fun _ => r
     -- The answer's replayable instances do not refute the problem (they need solver skolems, or
     -- are reported under quantifiers we cannot map back): ask again without quantifier
     -- rewriting first (the replay of this answer would likely fail, and slowly). If the ground
@@ -2071,7 +2112,7 @@ where
           let now ← IO.monoMsNow
           let checkMs := min (smt.counterexampleTimeout.get opts) (checkEnd - min checkEnd (now + limitMs))
           withOptions (smt.counterexampleTimeout.set · checkMs) <|
-            counterexampleMessage g st (fun ts => renderScript st asserts solver (some ts)) run
+            counterexampleMessage g st bud.origin (fun ts => renderScript st asserts solver (some ts)) run
               (accept := fun s => s == "sat" || s == "unknown"))
         fun ex => do if ex.isInterrupt then throw ex else pure (none, m!"")
       match r with
@@ -2098,7 +2139,7 @@ where
     -- (any failure, also a runtime exception, costs the counterexample, not the `sat` message;
     -- an interrupt is the elaboration's cancellation)
     let (v, msg) ← tryCatchRuntimeEx
-      (counterexampleMessage g sp.st (fun ts => renderScript sp.st sp.asserts sp.solver (some ts))
+      (counterexampleMessage g sp.st bud.origin (fun ts => renderScript sp.st sp.asserts sp.solver (some ts))
         (run sp.quantified))
       fun ex => do
         if ex.isInterrupt then throw ex
@@ -2111,6 +2152,7 @@ where
       match ← datatypesModel sp run with
       | some (some (.confirmed _), m) => pure m
       | some (some (.refuted _), m) => pure m
+      | some (some (.empty ..), m) => pure m
       | _ => pure msg
     bud.cexCache.modify (·.insert key msg)
     return msg
@@ -2128,7 +2170,7 @@ where
         if (renderScript st asserts sp.solver) == renderScript sp.st sp.asserts sp.solver then
           return none
         trace[smgmt.counterexample] "the model of the problem with SMT-LIB datatypes"
-        some <$> counterexampleMessage g st (fun ts => renderScript st asserts sp.solver (some ts))
+        some <$> counterexampleMessage g st bud.origin (fun ts => renderScript st asserts sp.solver (some ts))
           (run (isQuantified st asserts)))
       fun ex => do
         if ex.isInterrupt then throw ex
@@ -2194,8 +2236,21 @@ def evalSmtCore (only : Bool) (args : Array Term) : TacticM Unit := do
   let bud ← Budget.new (smt.budget.get opts) (smt.timeout.get opts)
   let plog ← IO.mkRef (#[] : Array (String × Float))
   let tStart ← IO.monoNanosNow
-  let g0 ← getMainGoal
-  let rest := (← getGoals).filter (· != g0)
+  let gUser ← getMainGoal
+  let rest := (← getGoals).filter (· != gUser)
+  -- the goal as the user stated it, which a counterexample must refute (`CexOrigin`): its binders
+  -- introduced here, once, so that they are locals of every preprocessed goal (whose
+  -- preprocessing starts with `intros` anyway)
+  let (ctx, target) ← gUser.withContext do
+    let ctx := (← getLCtx).foldl (init := #[]) fun acc d =>
+      if d.isImplementationDetail then acc else acc.push d.fvarId
+    return (ctx, ← instantiateMVars (← gUser.getType))
+  let (introduced, g0) ← gUser.intros
+  setGoals (g0 :: rest)
+  let origin ← g0.withContext do
+    return { lctx := ← getLCtx, insts := ← getLocalInstances, ctx, target, intros := introduced,
+             body := ← instantiateMVars (← g0.getType) : CexOrigin }
+  let bud := { bud with origin := some origin }
   try
     let trust := smt.trust.get opts
     let recMode := smt.reconstruction.get opts

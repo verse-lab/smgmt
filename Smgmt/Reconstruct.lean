@@ -818,7 +818,7 @@ def nestedInstanceLemmas (q : SExpr) (tuples : Array (Array SExpr)) (max : Nat :
     ReaderT MapCtx MetaM (Array (Expr × Expr) × Nat) := do
   let ctx ← read
   let some (vs, ss, body) := SkMap.forall? q | return (#[], tuples.size)
-  -- (an axiom of the encoding, `∀ x0, f x0 ≥ 0`: nothing to replay)
+  -- (an axiom of the encoding, `∀ x0!, f x0! ≥ 0` (`axVar`): nothing to replay)
   if !((vs ++ SkMap.boundNames body).any (SkMap.counter? · |>.isSome)) then return (#[], 0)
   let some bs := SkMap.qBinders ctx.st.quants vs ss body | return (#[], tuples.size)
   let some (fvs0, vals0) ← blockContext vs bs body | return (#[], tuples.size)

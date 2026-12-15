@@ -66,6 +66,12 @@ structure RepState where
   members : Std.HashMap FVarId (Array FVarId) := {}
   /-- the assumptions of `assume-push` -/
   scopeHs : FVarIdSet := {}
+  /-- local ↦ the bound variables free in its type (only if there are some): scope assumptions,
+  skolem facts and the steps that depend on them; a step whose proof mentions such a local is not
+  generalised over these variables (`recordStep`) -/
+  pinOf : Std.HashMap FVarId (Array FVarId) := {}
+  /-- the keys of `pinOf` -/
+  pinIds : FVarIdSet := {}
   /-- local ↦ the locals its type and value mention (readings skipped), as `scopeDeps` found them;
   a scope's step (a lambda over the closed steps inside it) gets them from those
   (`presetDeps`), instead of a pass over its value -/
@@ -2656,10 +2662,10 @@ def addStep (n : Name) (ty v : Expr) : PM Expr := do
   if (← IO.getEnv "SMT_PROOF_KTEST").isSome then dbgLog s!"step {n}"
   addLet n ty v
 
-/-- The locals of `ids` in `e`, memoised by address: across calls for the readings (`keep`,
-alive as long as the replay; another address may be reused after it is freed), within the call
-for the rest. -/
-unsafe def varFVarsImpl (ids : FVarIdSet) (keep : Std.HashSet USize) (e : Expr) :
+/-- The locals of `ids` or `pins` in `e`, memoised by address: across calls for the readings
+(`keep`, alive as long as the replay; another address may be reused after it is freed: the
+readings mention no local of `pins`, proofs only), within the call for the rest. -/
+unsafe def varFVarsImpl (ids pins : FVarIdSet) (keep : Std.HashSet USize) (e : Expr) :
     StateM (Std.HashMap USize (Array FVarId)) (Array FVarId) := do
   let (r, (m, _)) := (go e).run (← get, {})
   set m
@@ -2673,7 +2679,7 @@ where
     let union (x y : Array FVarId) : Array FVarId :=
       if x.isEmpty then y else y.foldl (fun acc f => if acc.contains f then acc else acc.push f) x
     let r ← match e with
-      | .fvar id => pure (if ids.contains id then #[id] else #[])
+      | .fvar id => pure (if ids.contains id || pins.contains id then #[id] else #[])
       | .app f x => pure (union (← go f) (← go x))
       | .lam _ t b _ | .forallE _ t b _ => pure (union (← go t) (← go b))
       | .letE _ t v b _ => pure (union (← go t) (union (← go v) (← go b)))
@@ -2684,19 +2690,50 @@ where
     return r
 
 @[implemented_by varFVarsImpl]
-opaque varFVars (ids : FVarIdSet) (keep : Std.HashSet USize) (e : Expr) :
+opaque varFVars (ids pins : FVarIdSet) (keep : Std.HashSet USize) (e : Expr) :
   StateM (Std.HashMap USize (Array FVarId)) (Array FVarId)
 
+/-- `h`'s type mentions the bound variables `vs` free (`recordStep`). -/
+def pinLocal (h : Expr) (vs : Array FVarId) : PM Unit := do
+  if vs.isEmpty then return
+  let .fvar id := h | return
+  modify fun s => { s with pinOf := s.pinOf.insert id vs, pinIds := s.pinIds.insert id }
+
+/-- The bound variables free in `e` (a reading or a type made of readings). -/
+def boundVarsOf (e : Expr) : PM (Array FVarId) := do
+  let rs ← getThe ReadState
+  if rs.varIds.isEmpty then return #[]
+  let (a, m) := (varFVars rs.varIds {} rs.readPtrs e).run rs.varMemo
+  modifyThe ReadState fun s => { s with varMemo := m }
+  return a
+
 /-- Generalise the proof `pr : cE` of a step over the bound variables it mentions and record it
-as a local definition. -/
+as a local definition.
+
+A bound variable is one local for all its occurrences, so a step can be generalised over it only
+if no other local of its proof has a type that mentions it: the assumption of a scope whose
+formula has the variable free (cvc5 instantiates `∀ y, y = f x` under the binder of `x`, in a
+scope generalised over `x` as a whole), a skolem fact `hsk` of such a formula, or a step that
+depends on one of these. Such a variable is *pinned*: the step is not generalised over it (the
+enclosing scope or `Exists.elim` binds it), and the step's own type, if it mentions the
+variable, pins it in turn (`pinOf`). Generalising over it anyway gave `fun x => hA t[x]` the type
+`∀ x, t[x] = f x` while `hA t[x] : t[x] = f x₀` (the kernel: "let-declaration type mismatch"). -/
 def recordStep (id : String) (c : Nat) (cE pr : Expr) : PM StepRes := do
   -- (the bound variables it mentions: memoised by address over all steps)
   let rs ← getThe ReadState
-  let fs ← if rs.varIds.isEmpty then pure #[] else do
-    let (a, m) := (varFVars rs.varIds rs.readPtrs cE).run rs.varMemo
-    let (b, m) := (varFVars rs.varIds rs.readPtrs pr).run m
+  let pins := (← get).pinIds
+  let (fs, tyVars) ← if rs.varIds.isEmpty then pure (#[], #[]) else do
+    let (a, m) := (varFVars rs.varIds pins rs.readPtrs cE).run rs.varMemo
+    let (b, m) := (varFVars rs.varIds pins rs.readPtrs pr).run m
     modifyThe ReadState fun s => { s with varMemo := m }
-    pure (b.foldl (fun acc f => if acc.contains f then acc else acc.push f) a)
+    let all := b.foldl (fun acc f => if acc.contains f then acc else acc.push f) a
+    let pinOf := (← get).pinOf
+    let pinned := all.foldl (fun acc f => (pinOf.getD f #[]).foldl
+      (fun acc v => if acc.contains v then acc else acc.push v) acc) #[]
+    let isVar (f : FVarId) := rs.varIds.contains f
+    -- (generalised over the others; its type has the pinned ones of its conclusion free)
+    pure (all.filter fun f => isVar f && !pinned.contains f,
+          a.filter fun f => isVar f && pinned.contains f)
   let lctx := rs.lctx
   let fs := fs.qsort fun a b => ((lctx.find? a).map (·.index)).getD 0 < ((lctx.find? b).map (·.index)).getD 0
   let gvars := fs.map mkFVar
@@ -2705,6 +2742,7 @@ def recordStep (id : String) (c : Nat) (cE pr : Expr) : PM StepRes := do
   if (← IO.getEnv "SMT_PROOF_SIZES").isSome then
     dbgLog s!"size {id} dag {dagSize v} depth {v.approxDepth} tydag {dagSize ty}"
   let h ← timed "addStep" (addStep (Name.mkSimple s!"s{id.drop 2}") ty v)
+  pinLocal h tyVars
   let r : StepRes := { h, gvars, concl := c }
   modify fun s => { s with results := s.results.insert id r }
   return r
@@ -2783,6 +2821,7 @@ partial def process (pf : CpcProof) (inputs : Std.HashMap Expr (Array Input)) (c
       let sz := (← getThe ReadState).lctx.decls.size
       modify fun s => { s with scanIdx := max s.scanIdx sz }
     let h ← addLocal `hA fE
+    pinLocal h (← boundVarsOf fE)
     modify fun s => { s with scopes := s.scopes.push (h, f, n), scopeHs := s.scopeHs.insert h.fvarId!,
                              results := s.results.insert id { h, gvars := #[], concl := f } }
   | .stepPop id _ _ premises _ =>
@@ -2920,6 +2959,9 @@ partial def skolemize (id : String) (c : Nat) (prems : Array (Nat × Expr)) : PM
     let .app (.app (.const ``Exists _) α) pr := exTy | throwError "smt proof: skolemize {exTy}"
     let k ← addLocal (Name.mkSimple s!"sk{j}") α
     let hk ← addLocal (Name.mkSimple s!"hsk{j}") (pr.beta #[k]).headBeta
+    -- (`hk`'s type, the skolem formula, may mention bound variables free: `recordStep`)
+    let exTyFs := (collectFVars {} exTy).fvarIds.filter (← getThe ReadState).varIds.contains
+    pinLocal hk exTyFs
     let exFs := (collectFVars {} ex).fvarIds
     modify fun s => { s with elims := s.elims.insert hk.fvarId! (ex, k),
                              elimOf := (s.elimOf.insert k.fvarId! (hk.fvarId!, exFs)).insert hk.fvarId! (hk.fvarId!, exFs) }
@@ -2996,7 +3038,7 @@ structure ReplayStats where
 /--
 Reconstruct a proof of the goal `g` (its target, in its context) from cvc5's output `out` (a
 CPC proof of `unsat`). `asserts`: our script's assertions; `facts`: assertion name ↦ proof of
-the Lean fact it was translated from (`goal`: the negated target); `st`: the translation. The
+the Lean fact it was translated from (`st.goalName`: the negated target); `st`: the translation. The
 result is kernel-checked (an auxiliary theorem, `mkProofConst`): `none` and the reason if the
 replay fails.
 -/
@@ -3036,8 +3078,7 @@ def reconstructFromProof (g : MVarId) (st : TransState) (asserts : Array SExpr)
     let mut inputs : Std.HashMap Expr (Array Input) := {}
     for (i, n?) in ins do
       let proof? : Option Expr ← match n? with
-        | some "goal" => pure hgoal?
-        | some n => pure facts[n]?
+        | some n => if n == st.goalName then pure hgoal? else pure facts[n]?
         | none => pure none
       if n?.isSome && proof?.isNone then continue
       try

@@ -85,7 +85,16 @@ Survey (`SMT_DUMP_DIR`, all queries of the main/xeval/smtlib/scaling/ext suites,
     instances), congruence elsewhere; a tactic only if that fails. Axioms of the encoding
     (datatype axioms, `Nat` guards) are proved by small tactics.
   * **Steps** become local definitions `hᵢ : ∀ xs, R(Fᵢ)`, generalised over the bound variables
-    their proof mentions (steps below binders, used by `cong` over `∀`).
+    their proof mentions (steps below binders, used by `cong` over `∀`), except the *pinned* ones:
+    a bound variable is one local for all its occurrences, so a step cannot be generalised over a
+    variable that the type of another local of its proof mentions — the assumption of a scope
+    with the variable free (cvc5 proves `∀ x, ¬∀ y, y = f x` by a scope assuming `∀ y, y = f x`
+    under the binder of `x`), a skolem fact of such a formula, a step depending on them
+    (`recordStep`, `pinOf`; the enclosing scope's step is generalised over it). Before, the
+    `instantiate` step `fun x' => hA (f x' - 1)` got the type `∀ x', f x' - 1 = f x'` while
+    `hA : ∀ y, y = f x` (the kernel: "let-declaration type mismatch"): every goal refuted by
+    cvc5's variable elimination in a nested quantifier, `∀ x y, f x = y`, `∀ x y, f x < y`
+    (`Tests/ProofReconPinned.lean`).
   * **Rules**: resolution (`resolution`, `chain_resolution`, `chain_m_resolution`, `factoring`,
     `reordering`) by backward unit propagation: under `¬C`, each premise's pivot literal is
     derived by one `Or.elim` chain (linear, built with de Bruijn indices directly); CNF and
@@ -404,4 +413,5 @@ inside scopes, in proof mode); fix1: `Tests/ProofReconBridge.lean`, `Tests/Proof
 (`ProofReconBridgeDecide`), `Tests/ProofReconRoute.lean` (`ProofReconRouteSteps`, the firm cap;
 `ProofReconRouteAutoMax`), `Tests/ProofReconScale.lean`, `Tests/ProofReconProofArgs.lean`,
 `Tests/ProofReconBridgeDefs.lean` (bridges through the translation's unfoldings),
-`Tests/ProofReconArith.lean` (arithmetic rules), `Tests/ProofReconTheories.lean` (sets, arrays, a `Std.HashMap` handler's readings).
+`Tests/ProofReconArith.lean` (arithmetic rules), `Tests/ProofReconTheories.lean` (sets, arrays, a `Std.HashMap` handler's readings),
+`Tests/ProofReconPinned.lean` (steps under a scope whose assumption has a bound variable free).
