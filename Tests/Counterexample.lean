@@ -311,6 +311,53 @@ error: smt: the goal is false: kernel-checked counterexample
 set_option smt.solver "z3" in
 example (F : Bool → Int → Int) (h2 : F true 0 = 1) : F false 1 = 1 := by smt
 
+-- `Bool` and `Prop` are both the SMT sort `Bool`: a model's `Bool` parameter in a `Prop` position
+-- (the body of a predicate `Q : Bool → Prop`, `fun x => x`) is `x = true`, and a `Prop`
+-- parameter in a `Bool` position is `decide x` (the values did not type-check: `Q := fun x => x`)
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  Q := fun x => x = true
+-/
+#guard_msgs in
+example (Q : Bool → Prop) : Q true → Q false := by smt
+
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  Q := fun x => x = true
+-/
+#guard_msgs in
+example (Q : Bool → Prop) (h : Q true) : Q false := by smt
+
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  Q := fun x => x = true
+  b := true
+-/
+#guard_msgs in
+example (Q : Bool → Prop) (b : Bool) (h : Q b) : Q (!b) := by smt
+
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  P := fun x => decide x
+-/
+#guard_msgs in
+example (P : Prop → Bool) (h : P True) : P False := by smt
+
+-- (several parameters, a `Bool` one among others, in `if` bodies: these worked already)
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  Q := fun x y => x = true ∧ ¬y = true
+-/
+#guard_msgs in
+example (Q : Bool → Bool → Prop) (h : Q true false) : Q false true := by smt
+
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  Q := fun x y => if x = 1 then y = true else x = 2 ∧ ¬y = true
+-/
+#guard_msgs in
+example (Q : Int → Bool → Prop) (h : Q 1 true) (h2 : Q 2 false) : Q 3 true := by smt
+
 -- the array values of z3's models: `(_ as-array k)`, `lambda`, `store`
 /--
 info: fun x => if x = 3 then 7 else 0
@@ -842,5 +889,80 @@ open Lean Elab Command in
     modify fun s => { s with messages := msgs }
   unless (← count) == n0 do
     throwError "the counterexample check left {(← count) - n0} declarations behind"
+
+/-! ## Hypotheses named like the negated goal
+
+The negated goal is identified by its position among the checked parts, not by a name: a user's
+hypothesis called `hneg` or `hng` (the names the preprocessing used for the negated goal) that
+fails at the values is reported as that hypothesis, not as "the goal holds at". -/
+
+/--
+error: smt: the solver's model is not a counterexample in Lean: hypothesis `hneg` fails at
+  a := 0
+the solver assumed
+  double a = 5
+hint: the solver did not know a fact that holds in Lean (a lemma, a definition to unfold, or a detail of the encoding): give it more facts, e.g. `smt [lemma]`
+-/
+#guard_msgs in
+set_option smt.solver "z3" in
+example (a : Nat) (hneg : double a = 5) : False := by smt only []
+
+/--
+error: smt: the solver's model is not a counterexample in Lean: hypothesis `hng` fails at
+  a := 0
+the solver assumed
+  double a = 5
+hint: the solver did not know a fact that holds in Lean (a lemma, a definition to unfold, or a detail of the encoding): give it more facts, e.g. `smt [lemma]`
+-/
+#guard_msgs in
+set_option smt.solver "z3" in
+example (a : Nat) (hng : double a = 5) : False := by smt only []
+
+-- (an existential goal, which the preprocessing negates into a hypothesis)
+/--
+error: smt: the solver's model is not a counterexample in Lean: hypothesis `hneg` fails at
+  a := 0
+the solver assumed
+  double a = 5
+hint: the solver did not know a fact that holds in Lean (a lemma, a definition to unfold, or a detail of the encoding): give it more facts, e.g. `smt [lemma]`
+-/
+#guard_msgs in
+set_option smt.solver "z3" in
+example (a : Nat) (hneg : double a = 5) : ∃ b : Nat, b < 0 := by smt only []
+
+-- the issue's reproduction (a `BEq` instance that is not lawful)
+section
+local instance : BEq Nat := ⟨fun _ _ => false⟩
+/--
+error: smt: the solver's model is not a counterexample in Lean: hypothesis `hneg` fails at
+  x := 1
+the solver assumed
+  x == x = true
+hint: the solver did not know a fact that holds in Lean (a lemma, a definition to unfold, or a detail of the encoding): give it more facts, e.g. `smt [lemma]`
+-/
+#guard_msgs in
+example (x : Nat) (hneg : (x == x) = true) : x = 0 := by smt
+end
+
+-- the negated goal itself: still "the goal holds at"
+/--
+error: smt: the solver's model is not a counterexample in Lean: the goal holds at
+  a := 3
+the solver assumed
+  double a = 7
+hint: the solver did not know a fact that holds in Lean (a lemma, a definition to unfold, or a detail of the encoding): give it more facts, e.g. `smt [lemma]`
+-/
+#guard_msgs in
+set_option smt.solver "z3" in
+example (a : Nat) (hneg : a = 3) : double a = 6 := by smt only []
+
+-- `smt [hneg]` means the user's `hneg` (here not a proof), not the negated existential goal that
+-- the preprocessing adds (its locals have inaccessible names)
+/--
+error: smt: expected a proof, got a term of type
+  Nat
+-/
+#guard_msgs in
+example (hneg : Nat) : ∃ y : Nat, y = hneg := by smt [hneg]
 
 end CounterexampleTests

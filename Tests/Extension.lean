@@ -142,6 +142,47 @@ example (a : Int) : ¬ MSet.mem a (MSet.empty : MSet Int) := by smt
 -- only the sort `(Set Int)`, no set operation: the logic must still include sets
 example (s t u : MSet Int) (h : s = t) (k : t = u) : s = u := by smt
 
+/-! A template is checked against the arguments of its constant: an operator has as many `$i` as
+value arguments, any number (templates beyond `$15` were rejected), a sort as many as explicit
+arguments; a `$i` beyond them is rejected. -/
+
+set_option linter.unusedVariables false in
+def f17 (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 : Int) : Int := a0 + a16
+attribute [smt_op "(+ $0 $16)"] f17
+
+example (x y : Int) : f17 x 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 y = y + x := by smt
+
+set_option linter.unusedVariables false in
+def f17b (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 : Int) : Int := a0 + a16
+
+/--
+error: smt: invalid SMT-LIB template for `SmgmtTests.Ext.f17b`: template `(+ $0 $17)`: no argument $17 (there are 17); `$i` is the `i`-th of its explicit arguments that are neither types nor proofs, from `$0`
+-/
+#guard_msgs in
+attribute [smt_op "(+ $0 $17)"] f17b
+
+-- (types and proofs are not value arguments: `x` and `y` are `$0` and `$1`)
+set_option linter.unusedVariables false in
+def g3 (α : Type) (x : Int) (h : x = x) (y : Int) : Int := x + y
+
+/--
+error: smt: invalid SMT-LIB template for `SmgmtTests.Ext.g3`: template `(+ $0 $2)`: no argument $2 (there are 2); `$i` is the `i`-th of its explicit arguments that are neither types nor proofs, from `$0`
+-/
+#guard_msgs in
+attribute [smt_op "(+ $0 $2)"] g3
+
+attribute [smt_op "(+ $0 $1)"] g3
+
+example (a b : Int) : g3 Nat a rfl b = a + b := by smt
+
+opaque S3 (a b c : Type) : Type
+
+/--
+error: smt: invalid SMT-LIB template for `SmgmtTests.Ext.S3`: template `(Array $0 $3)`: no argument $3 (there are 3); `$i` is the `i`-th of its explicit arguments, from `$0`
+-/
+#guard_msgs in
+attribute [smt_sort "(Array $0 $3)"] S3
+
 /-- A theory axiom: a proved lemma, sent whenever the theory is active (here: `Mem` occurs), and
 replayed like any other fact. (`smt_theory` extends an existing theory.) -/
 def Mem.clear (m : Mem) (a : Int) : Mem := m.wr a 0

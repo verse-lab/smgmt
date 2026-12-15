@@ -449,8 +449,71 @@ example : Int.fdiv (-7) 2 = -4 ∧ Int.tdiv (-7) 2 = -3 ∧ Int.fmod (-7) 2 = 1 
     Int.fdiv (-7) (-2) = 3 ∧ Int.tdiv (-7) (-2) = 3 ∧ Int.fmod 7 0 = 7 ∧ Int.tmod (-7) 0 = -7 := by
   smt
 example (a b : List Nat) : (a == b && b == a) = (a == b) := by smt
+-- the standard instances of `Nat`, `Int`, `Bool`: `==` is `=`
+example (x y : Nat) : (x == y) = true ↔ x = y := by smt
+example (x y : Int) (h : x ≠ y) : (x != y) = true := by smt
+example (a b : Bool) : (a == b) = true → a = b := by smt
+
+/-! A `BEq` instance of `Nat` that is not lawful: `==` is not `=` (it was for `Nat`/`Int`/`Bool`
+whatever the instance; the solver then "proved" goals that are false in Lean, and only the
+reconstruction failed). Now `==` is uninterpreted there, and the false goal gets a
+kernel-checked counterexample. -/
+section
+local instance unlawfulBEq : BEq Nat := ⟨fun _ _ => false⟩
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  x := 0
+-/
+#guard_msgs in
+example (x : Nat) : (x == x) = true := by smt
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  x := 0
+-/
+#guard_msgs in
+example (x : Nat) : (x != x) = false := by smt
+end
 
 -- linear `%` by a numeral: `QF_UFLIA` (cvc5's non-linear strategy times out)
 example (x : Int) : x % 3 ≤ 2 * x % 3 → 4 * x % 3 ≤ 2 * x % 3 := by smt
+
+/-! ## Equalities of proofs (proof irrelevance)
+
+An equality of two proofs of a proposition holds definitionally; it is translated as `true`
+(`≠` as `false`, `HEq` of proofs of the same proposition as `true`), and the proofs are not
+translated. They were values of an uninterpreted sort, and `h1 = h2` was `sat`. The
+reconstruction (both routes) and the kernel accept it by proof irrelevance. -/
+section
+set_option linter.unusedVariables false
+
+example (h1 h2 : True) : h1 = h2 := by smt
+example (p : Prop) (h1 h2 : p) : h1 = h2 := by smt
+example (h1 h2 : 0 = 0) : h1 = h2 := by smt
+example (P : Prop) : ∀ h1 h2 : P, h1 = h2 := by smt
+example (p : Prop) (h1 h2 : p) (h : ¬ (h1 = h2)) : False := by smt
+example (p : Prop) (h1 h2 : p) (h : h1 ≠ h2) : False := by smt
+example (p : Prop) (h1 h2 : p) : HEq h1 h2 := by smt
+set_option smt.reconstruction "proof" in
+example (x : Int) (h1 h2 : x > 0) (f : Int → Int) (hf : f x = 1) : h1 = h2 ∧ f x = 1 := by smt
+set_option smt.reconstruction "instances" in
+example (x : Int) (h1 h2 : x > 0) (f : Int → Int) (hf : f x = 1) : h1 = h2 ∧ f x = 1 := by smt
+set_option smt.reconstruction "proof" in
+example (P : Prop) : ∀ h1 h2 : P, h1 = h2 := by smt
+set_option smt.reconstruction "instances" in
+example (P : Prop) : ∀ h1 h2 : P, h1 = h2 := by smt
+
+-- (equalities of data are unchanged: here `a = b` is false; the counterexample is not checked, as
+-- the goal mentions the proofs `h1`, `h2`, which have no values)
+example (a b : Int) (h : a = b) : b = a := by smt
+/--
+error: smt: the solver found a counterexample, not checked: a local without a value
+  p := True
+  a := -1
+  b := 0
+-/
+#guard_msgs in
+set_option smt.portfolio false in
+example (p : Prop) (h1 h2 : p) (a b : Int) (h : a ≠ b) : h1 = h2 ∧ a = b := by smt
+end
 
 end SmgmtTests.Translate

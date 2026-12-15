@@ -22,7 +22,9 @@ translation:
 3. destructuring a top-level `∃`,
 4. skolemisation: an existential `∃ y, p xs y` (with `Nonempty` range) is replaced by
    `p xs (f xs)` for a fresh local function `f`, obtained from `Classical.epsilon` and then
-   made opaque (`cases` on `∃ f, ∀ xs, (∃ y, p xs y) ↔ p xs (f xs)`),
+   made opaque (`cases` on `∃ f, ∀ xs, (∃ y, p xs y) ↔ p xs (f xs)`); for an existential that
+   is not only positive (under an uninterpreted `F : Prop → Prop`), with the specification
+   `∀ xs y, p xs y → p xs (f xs)` as a hypothesis (`skolemizeOne?`),
 5. distributing `(a ∧ b) ∨ c` when `a ∧ b` contains a quantifier (only then: distributing every
    disjunction blows up the problem and slows down finite model finding).
 
@@ -272,10 +274,43 @@ private def splitAnd? (h ty : Expr) : MetaM (Option ((Expr × Expr) × (Expr × 
     let r ← mkLambdaFVars xs (mkApp3 (mkConst ``And.right) a b hb)
     return some ((l, ← mkForallFVars xs a), (r, ← mkForallFVars xs b))
 
+/-- Are all occurrences of the loose bound variable `i` in the proposition `t` positive (`pos`)
+through `∧`, `∨`, `¬`, `→`, and the bodies of `∀` and `∃`? `false` for an occurrence in any other
+context: under `↔`, `=`, an uninterpreted function (`F : Prop → Prop`), `decide`, an `if`. -/
+partial def bvarOnlyPositive (t : Expr) (i : Nat) (pos : Bool := true) : Bool :=
+  if !t.hasLooseBVar i then true else
+  match t with
+  | .bvar _ => pos
+  | .mdata _ b => bvarOnlyPositive b i pos
+  | .forallE _ d b _ =>
+    if b.hasLooseBVar 0 then !d.hasLooseBVar i && bvarOnlyPositive b (i + 1) pos
+    else bvarOnlyPositive d i (!pos) && bvarOnlyPositive b (i + 1) pos
+  | .app .. =>
+    if t.isAppOfArity ``Not 1 then bvarOnlyPositive t.appArg! i (!pos)
+    else if t.isAppOfArity ``And 2 || t.isAppOfArity ``Or 2 then
+      bvarOnlyPositive t.appFn!.appArg! i pos && bvarOnlyPositive t.appArg! i pos
+    else if t.isAppOfArity ``Exists 2 then
+      match t.appArg! with
+      | .lam _ d b _ =>
+        !t.appFn!.appArg!.hasLooseBVar i && !d.hasLooseBVar i && bvarOnlyPositive b (i + 1) pos
+      | _ => false
+    else false
+  | _ => false
+
 /-- Skolemise one existential of hypothesis `h`: add a local function `f` and replace `h` by its
-version with `∃ y, p xs y` replaced by `p xs (f xs)`. Returns the new goal and hypothesis. -/
+version with `∃ y, p xs y` replaced by `p xs (f xs)`. Returns the new goal and hypothesis, and
+the skolem's specification `∀ xs y, p xs y → p xs (f xs)` if it was added.
+
+If every occurrence of the existential is positive (`bvarOnlyPositive`: the usual case, after the
+negation normal form), this is ordinary skolemisation, and the problem stays equisatisfiable
+without more. Otherwise (`F (∃ n, Q n)` for an uninterpreted `F : Prop → Prop`, or under an `=`
+of propositions) the skolem's specification is kept as a hypothesis (it follows from the
+`ε`-definition): without it the link between the skolem and the existential is lost — the same
+existential in another hypothesis or the negated goal gets another skolem, and `F (Q sk₁)`,
+`¬F (Q sk₀)` is satisfiable. With it, `p xs (f xs)` is equivalent to `∃ y, p xs y` in every
+model, so the normalised problem is equisatisfiable with the original one. -/
 private def skolemizeOne? (g : MVarId) (h : FVarId) (idx : Nat) :
-    MetaM (Option (MVarId × FVarId)) := g.withContext do
+    MetaM (Option (MVarId × FVarId × Option FVarId)) := g.withContext do
   let ty ← instantiateMVars (← h.getType)
   -- 1. find the existential `E` and build `∃ f, ∀ args, E ↔ p (f args)` with its proof; `E` is
   -- returned abstracted over the telescope `xs` of `h`, the arguments as positions in `xs`
@@ -322,12 +357,28 @@ private def skolemizeOne? (g : MVarId) (h : FVarId) (idx : Nat) :
         (mkApp6 (mkConst ``congrArg [.succ .zero, .succ .zero]) (mkSort .zero) (mkSort .zero) e rhs motive eq)
         (mkAppN (mkFVar h) xs)
       let ty' ← mkForallFVars xs (motive.beta #[rhs])
-      return some (← mkLambdaFVars xs pf, ty')
-    let some (pf, ty') := r? | return none
+      return some (← mkLambdaFVars xs pf, ty', !bvarOnlyPositive bodyAbs 0)
+    let some (pf, ty', needSpec) := r? | return none
     let (h', g) ← g.note (← h.getUserName) pf ty'
     let g ← g.tryClear h
+    -- the specification `∀ args y, p args y → p args (f args)`, from `hf : ∀ args, (∃ y, p args y)
+    -- ↔ p args (f args)` (see above)
+    let (spec?, g) ← if !needSpec then pure (none, g) else g.withContext do
+      let hfTy ← instantiateMVars (← inferType hf)
+      let r? ← forallTelescope hfTy fun as iff => do
+        let some (lhs, rhs) := iff.iff? | return none
+        let .app (.app (.const ``Exists [u]) α) p := lhs | return none
+        withLocalDeclD `y α fun y => do
+          let py := (mkApp p y).headBeta
+          withLocalDeclD `hy py fun hy => do
+            let ex := mkApp4 (mkConst ``Exists.intro [u]) α p y hy
+            let pf := mkApp4 (mkConst ``Iff.mp) lhs rhs (mkAppN hf as) ex
+            return some (← mkLambdaFVars (as ++ #[y, hy]) pf, ← mkForallFVars (as ++ #[y, hy]) rhs)
+      let some (pf, ty) := r? | return (none, g)
+      let (spec, g) ← g.note (Name.mkSimple s!"_smt_skspec_{idx}") pf ty
+      return (some spec, g)
     let g ← g.tryClear hf.fvarId!
-    return some (g, h')
+    return some (g, h', spec?)
 
 /-- A disjunction `(a ∧ b) ∨ c` / `c ∨ (a ∧ b)` in `e` (not under a binder of `e`) whose
 conjunction contains a quantifier, with its distributed form and a proof of the equivalence.
@@ -466,10 +517,12 @@ partial def normalizeHyp (ctx : Simp.Context) (g : MVarId) (h0 : FVarId) (skolem
     -- 4. skolemise an existential
     let k ← skolems.get
     if k < 64 then
-      if let some (g', h') ← skolemizeOne? g h k then
+      if let some (g', h', spec?) ← skolemizeOne? g h k then
         skolems.set (k + 1)
         g := g'
         todo := todo.push (h', false)
+        -- (the specification, if `p` has quantifiers of its own)
+        if let some spec := spec? then todo := todo.push (spec, false)
         continue
     -- 5. distribute a disjunction over a conjunction with a quantifier
     if let some (g', h') ← distributeOne? g h then

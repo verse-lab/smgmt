@@ -47,3 +47,5 @@ import Tests.Names
 import Tests.WholeSplit
 import Tests.ReadmeExamples
 import Tests.Counterexample
+import Tests.FactArgs
+import Tests.HandlerScope

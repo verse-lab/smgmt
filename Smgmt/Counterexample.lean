@@ -254,13 +254,26 @@ def decInst (p : Expr) : MetaM Expr := do
 
 abbrev M := ExceptT String MetaM
 
+/-- The parameter `x` of a function value (`funVal`) at the expected type `ty`: both `Bool` and
+`Prop` are the SMT sort `Bool`, so a `Bool` parameter in a `Prop` position (the body of
+`Q : Bool → Prop`, `fun x => x`) is `x = true`, and a `Prop` parameter in a `Bool` position is
+`decide x`. -/
+def atType (x ty : Expr) : MetaM Expr := do
+  let xTy ← inferType x
+  if xTy == ty then return x
+  if ty.isProp then
+    if (← whnfR xTy).isConstOf ``Bool then return ← mkEq x (mkConst ``Bool.true)
+  else if xTy.isProp then
+    if (← whnfR ty).isConstOf ``Bool then return mkApp2 (mkConst ``Decidable.decide) x (← decInst x)
+  return x
+
 mutual
 /-- The Lean value of type `ty` for the solver's value `s`; `vars`: the parameters of a function
 value. Throws why it is not representable. -/
 partial def toVal (c : VCtx) (vars : Std.HashMap String Expr) (s : SExpr) (ty : Expr)
     (fuel : Nat := 32) : M Expr := do
   if let .atom a := s then
-    if let some x := vars[a]? then return x
+    if let some x := vars[a]? then return ← atType x ty
   if let some e := c.reps[s]? then
     if ← isDefEq (← inferType e) ty then return e
   -- a function value: an array (`store` chains, z3's `as-array` and `lambda`), or an element of
@@ -648,17 +661,15 @@ def blame (p : Expr) : MetaM (Option MessageData) := do
     return some m!"it uses classical choice"
   return none
 
-/-- The hypothesis that `preprocess` (`hneg`) or `normalizeGoal` (`hng`) made of the negated goal. -/
-def isNegGoal (n : Name) : Bool := n == `hneg || n == `hng
-
 /-- A hypothesis' name as the goal display shows it: `a✝` for an inaccessible one (introduced by
 the preprocessing: `a._@._internal…`). -/
 def hypName (n : Name) : String :=
   if n.hasMacroScopes then s!"{n.eraseMacroScopes}✝" else n.toString
 
-/-- What a part is: `hypothesis `h``, or `the goal`. -/
+/-- What a part is: `hypothesis `h``, or `the goal` (`none`: the negated goal is identified by
+its position among the parts, not by a name — a user's hypothesis may be called `hneg`). -/
 def partName (n? : Option Name) : MessageData := match n? with
-  | some n => if isNegGoal n then m!"the goal" else m!"hypothesis `{hypName n}`"
+  | some n => m!"hypothesis `{hypName n}`"
   | none => m!"the goal"
 
 /-- The conjunction `p₁ ∧ (p₂ ∧ … pₙ)` of `ps` (not empty). -/
@@ -1435,7 +1446,7 @@ def report (g : MVarId) (st : TransState) (p : Plan) (model : Model) (timeoutMs 
           element{body}{assumed}"
       | .refuted h? =>
         let what := match h? with
-          | some h => if isNegGoal h then m!"the goal holds at" else m!"hypothesis `{hypName h}` fails at"
+          | some h => m!"hypothesis `{hypName h}` fails at"
           | none => m!"the goal holds at"
         m!"smt: the solver's model is not a counterexample in Lean: {what}{body}{assumed}\n\
           hint: the solver did not know a fact that holds in Lean (a lemma, a definition to \

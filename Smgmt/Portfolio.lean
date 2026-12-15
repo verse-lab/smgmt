@@ -31,6 +31,9 @@ structure RaceCfg where
   script : Thunk String
   /-- start after this many milliseconds (from the start of the race) without a definite answer -/
   delayMs : Nat := 0
+  /-- the command line has options of `smt.solverArgs`: an output that does not begin with an
+  answer is an error (`unexpectedOutput?`) -/
+  userArgs : Bool := false
   deriving Inhabited
 
 private structure Racer where
@@ -46,11 +49,13 @@ private def Racer.start (cmd : String) (args : Array String) : IO Racer := do
 
 /-- The answer of a finished racer; an output that does not parse (a solver error, e.g. z3 on a
 construct it does not support) is reported as status `error`; running out of memory as
-`unknown` (`interpretOutput`). -/
-private def Racer.result (r : Racer) : IO SolverResult := do
+`unknown` (`interpretOutput`). `userArgs`: `RaceCfg.userArgs`. -/
+private def Racer.result (r : Racer) (userArgs : Bool) : IO SolverResult := do
   let code ← r.child.wait
   let out ← IO.ofExcept r.out.get
   let err ← IO.ofExcept r.err.get
+  if userArgs then
+    if let some msg := unexpectedOutput? out then return { status := "error", raw := msg }
   -- (the launcher could not execute the solver)
   if (code == 126 || code == 127) && out.isEmpty && !isMemoryError err then
     return { status := "error", raw := s!"smt: could not run the solver: {err}" }
@@ -108,7 +113,7 @@ def race (cfgs : Array RaceCfg) (timeoutMs : Nat) (cancelTk? : Option IO.CancelT
       for i in [0:cfgs.size] do
         if let some r := racers[i]! then
           if results[i]!.isNone && (← IO.hasFinished r.out) then
-            results := results.set! i (some (← r.result))
+            results := results.set! i (some (← r.result cfgs[i]!.userArgs))
             live.modify (·.filter (·.1 != i))
       -- a definite answer wins (the others are killed below)
       let mut winner : Option Nat := none
