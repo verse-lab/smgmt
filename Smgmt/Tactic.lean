@@ -386,10 +386,16 @@ be much worse than `ALL`'s (`a % b = 1` with variable `b`: timeout vs. 0 s), so 
 -/
 def problemLogic (st : TransState) (asserts : Array SExpr) (solver : Solver := .cvc5) : String :=
   if isQuantified st asserts then "ALL" else
+  -- (a theory's SORT counts too, not only its operations: `x = y` over `(_ BitVec 2)` is a
+  -- bitvector atom, which `QF_UFNIA` rejects; likewise its literals, `#b01`, `#x0f`)
   let exotic (a : String) : Bool :=
     ["select", "store", "Array", "Real", "to_real", "to_int", "is_int", "/", "declare-datatype",
-      "declare-datatypes", "declare-codatatypes"].contains a ||
-    a.startsWith "str." || a.startsWith "seq." || a.startsWith "bv" || a.startsWith "set."
+      "declare-datatypes", "declare-codatatypes", "BitVec", "Set", "Bag", "Seq", "String",
+      "RegLan", "FloatingPoint", "RoundingMode", "Float16", "Float32", "Float64", "Float128",
+      "FiniteField", "Tuple", "UnitTuple", "Relation"].contains a ||
+    a.startsWith "str." || a.startsWith "seq." || a.startsWith "bv" || a.startsWith "set." ||
+    a.startsWith "#b" || a.startsWith "#x" || a.startsWith "re." || a.startsWith "fp." ||
+    a.startsWith "bag." || a.startsWith "ff." || a.startsWith "rel." || a.startsWith "tuple"
   let all := asserts ++ st.decls ++ st.auxAsserts
   if all.any (·.anyAtom exotic) || all.any (·.hasNonlinear) then
     if solver == .z3 then "ALL" else "QF_ALL"  -- z3 does not know `QF_ALL`
