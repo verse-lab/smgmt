@@ -3,7 +3,7 @@
 The full reference: options, the reconstruction pipeline, the extension API, benchmarks and their
 history. For installing and using smgmt, start with [README.md](README.md).
 
-Toolchain: `leanprover/lean4:v4.37.0-rc1`. Solvers: `cvc5` (default; 1.3.2) and `z3` (4.13.3), found
+Toolchain: `leanprover/lean4:v4.37.0`. Solvers: `cvc5` (default; 1.3.2) and `z3` (4.13.3), found
 on `PATH` (looked up once per process: spawning by a bare name costs Lean ~1 ms per `PATH` entry)
 or through `SMT_CVC5_PATH` / `SMT_Z3_PATH`.
 

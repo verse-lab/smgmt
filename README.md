@@ -14,17 +14,18 @@ prove something false.
 
 ## Installation
 
-1. **Lean.** smgmt is tagged by Lean version, as Mathlib is: tag `v4.37.0-rc1` for
-   `leanprover/lean4:v4.37.0-rc1` (branch `master`), and tag `v4.35.0` for Lean v4.35.0 (branch
-   `lean-v4.35.0`, the same tactic). Use the tag of your project's Lean version.
+1. **Lean.** smgmt is tagged by Lean version, as Mathlib is: tag `v4.37.0` for
+   `leanprover/lean4:v4.37.0` (branch `master`, the maintained version). Older tags stay
+   available: `v4.37.0-rc1`, and `v4.35.0` for Lean v4.35.0 (branch `lean-v4.35.0`, no longer
+   maintained). Use the tag of your project's Lean version.
 2. **Add the dependency** to your lakefile:
    ```toml
    [[require]]
    name = "smgmt"
    git = "https://github.com/verse-lab/smgmt"
-   rev = "v4.37.0-rc1"   # the tag of your Lean version, e.g. "v4.35.0"
+   rev = "v4.37.0"       # the tag of your Lean version
    ```
-   or, in `lakefile.lean`: `require smgmt from git "https://github.com/verse-lab/smgmt" @ "v4.37.0-rc1"`.
+   or, in `lakefile.lean`: `require smgmt from git "https://github.com/verse-lab/smgmt" @ "v4.37.0"`.
 3. **Install the solvers**: [cvc5](https://github.com/cvc5/cvc5/releases) (tested with 1.3.2) and
    [z3](https://github.com/Z3Prover/z3/releases) (tested with 4.13.3). They must be on `PATH`, or
    set `SMT_CVC5_PATH` / `SMT_Z3_PATH`.
