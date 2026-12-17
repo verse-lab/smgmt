@@ -49,3 +49,7 @@ import Tests.ReadmeExamples
 import Tests.Counterexample
 import Tests.FactArgs
 import Tests.HandlerScope
+import Tests.UnusedFacts
+import Tests.ProofReconMVars
+import Tests.OfNatFacts
+import Tests.BitVecToNat

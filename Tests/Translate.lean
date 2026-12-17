@@ -45,6 +45,29 @@ example (f : Int → Int) (h : f 10 = 10) : let y := 10; f y = 10 := by smt
 example (f : Int → Int) (h : f 10 = 10) : (let y := 10; f y) = 10 := by smt
 example (f : Int → Int) (h : let y := 3; f y = 0) : f 3 = 0 := by smt
 
+-- `have` in the context (Lean 4.37: a local with a nondependent value, which the elaborator hides
+-- but the kernel knows): its value is the problem's, as a `let`'s (`revealHaveValues`; it was
+-- sent as an unconstrained constant, and `k = 7` "refuted" by `k := 0`)
+example : True := by
+  have k : Nat := 7
+  have _h : k = 7 := by smt
+  trivial
+example (f : Int → Int) (h : f 10 = 10) : True := by
+  have y : Int := 10
+  have g : Int → Int := fun x => f x + y
+  have _h : g y = 20 := by smt
+  trivial
+-- after hypotheses, a value mentioning them, nested; a type depending on one
+example (x : Nat) (hx : x > 0) : True := by
+  have k : Nat := x + 1
+  have m : Nat := k * 2
+  have _h : m > 2 := by smt
+  trivial
+example (xs : List Int) (h : xs = [1, 2]) : True := by
+  have n : Nat := xs.length
+  have _h : n = 2 := by smt [List.length_cons, List.length_nil]
+  trivial
+
 def usum : List Int → Int
   | [] => 0
   | x :: xs => x + usum xs

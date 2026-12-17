@@ -76,6 +76,9 @@ partial def infer (vars : Std.HashMap String SExpr) (t : SExpr) : M (Option SExp
     if b.startsWith "bv" then return some (.list [.atom "_", .atom "BitVec", .atom w])
     return none
   | .list (.atom f :: args) => inferApp vars t f args
+  | .list [.list [.atom "_", .atom "int2bv", .atom w], a] =>
+    expect "int2bv" (← infer vars a) intS
+    return some (.list [.atom "_", .atom "BitVec", .atom w])
   | .list (.list [.atom "_", .atom "is", .atom c] :: args) =>
     unless env.ctors.contains c do err s!"tester of an unknown constructor {c}"
     for a in args do discard <| infer vars a
@@ -143,6 +146,11 @@ where
         unless s matches .list [.atom "_", .atom "BitVec", _] do
           err s!"{f}: non-bitvector sort {s} in {t}"
       return some boolS
+    | "bv2nat" =>
+      if let some (some s) := ss.head? then
+        unless s matches .list [.atom "_", .atom "BitVec", _] do
+          err s!"bv2nat: non-bitvector sort {s} in {t}"
+      return some intS
     | "to_real" => return some realS
     | "to_int" => return some intS
     | "is_int" => return some boolS

@@ -156,7 +156,7 @@ TOOLS: dict[str, Tool] = {
         lambda f: ["lake", "lean", f]),
     "grind": Tool(
         "grind", "", _grind_tactic, ROOT / "Bench" / "Gen", ROOT,
-        lambda f: toolchain_lean("v4.37.0-rc1") + [f]),          # core only, no lake
+        lambda f: toolchain_lean("v4.37.0") + [f]),          # core only, no lake
     "leansmt": Tool(
         "leansmt", "import Smt\n", _leansmt_tactic, LEANSMT / "LeanSmtBench" / "Gen", LEANSMT,
         lambda f: ["lake", "lean", f]),                           # cvc5 FFI needs `lake lean`
@@ -572,8 +572,8 @@ def write_summary(results: list[Result], probs: list[Problem], tools: list[str],
 
 def elab_check(pre, probs: list[Problem], scratch: Path, tag: str = "",
                proof_heartbeats: int | None = None) -> int:
-    """All statements with `sorry` on v4.37.0-rc1 (plain lean) and v4.36.0 (lake lean, with Smt);
-    the manual `@proof`s (sorry-free) on v4.37.0-rc1."""
+    """All statements with `sorry` on v4.37.0 (plain lean) and v4.36.0 (lake lean, with Smt);
+    the manual `@proof`s (sorry-free) on v4.37.0."""
     bad = 0
 
     def mk(ps, with_proof):
@@ -590,10 +590,10 @@ def elab_check(pre, probs: list[Problem], scratch: Path, tag: str = "",
 
     with_pf = [p for p in probs if p.proof]
     targets = [
-        ("v4.37.0-rc1", scratch / f"ElabCheck37{tag}.lean", None, "", mk(probs, False)),
+        ("v4.37.0", scratch / f"ElabCheck37{tag}.lean", None, "", mk(probs, False)),
         ("v4.36.0", LEANSMT / "LeanSmtBench" / "Gen" / f"ElabCheck36{tag}.lean", LEANSMT, "import Smt\n",
          mk(probs, False)),
-        ("v4.37.0-rc1", scratch / f"ProofCheck37{tag}.lean", None, "", mk(with_pf, True)),
+        ("v4.37.0", scratch / f"ProofCheck37{tag}.lean", None, "", mk(with_pf, True)),
     ]
     for ver, path, cwd, hdr, (text, owner) in targets:
         path.parent.mkdir(parents=True, exist_ok=True)

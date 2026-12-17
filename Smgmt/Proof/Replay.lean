@@ -505,7 +505,7 @@ def tacProof (goal : Expr) (tac : String) (ms : Nat) (closed := false) : PM (Opt
     if r == some true then
       let pf ← instantiateMVars mvar
       -- (error recovery of a tactic can leave `sorry` behind, its error message discarded above)
-      if !pf.hasExprMVar && !pf.hasSorry then return some pf
+      if !pf.hasMVar && !pf.hasSorry then return some pf
     s.restore
     return none
 
@@ -955,7 +955,7 @@ partial def bInline (e r : Expr) : BM (Option Expr) := do
     unless ← isDefEq lhs e do continue
     let pf ← instantiateMVars (mkAppN lem xs)
     let rhs ← instantiateMVars rhs
-    if pf.hasExprMVar || rhs.hasExprMVar then continue
+    if pf.hasMVar || rhs.hasMVar then continue
     let h₁ ← if isIff then mkPropExt pf else pure pf
     let some h₂ ← withReader ({ · with fuel := ctx.fuel - 1 }) (bAny rhs.headBeta r) | continue
     return some (← mkEqTrans h₁ h₂)
@@ -1246,7 +1246,7 @@ def applyEqLemma (lem : Name) (cE : Expr) : MetaM (Option Expr) := do
     let (ms, _, ty) ← forallMetaTelescopeReducing (← inferType c)
     if ← isDefEq ty cE then
       let pf ← instantiateMVars (mkAppN c ms)
-      if !pf.hasExprMVar then return some pf
+      if !pf.hasMVar then return some pf
     s.restore
     return none
   catch _ => s.restore; return none
@@ -1364,7 +1364,7 @@ def applyLemma (lem : Name) (cE : Expr) (prems : Array Expr := #[]) (arithTy? : 
         let some inst ← synthInstance? (← instantiateMVars (← inferType m)) | s.restore; return none
         unless ← isDefEq m inst do s.restore; return none
     let pf ← instantiateMVars (mkAppN c ms)
-    if pf.hasExprMVar then s.restore; return none
+    if pf.hasMVar then s.restore; return none
     -- (unified with `cE` already: the type hint saves the step's check from unfolding the
     -- instances again)
     return some (← mkExpectedTypeHint pf cE)
@@ -1897,7 +1897,12 @@ partial def ruleProof (rule : String) (c : Nat) (cE : Expr) (prems : Array (Nat 
     -- (`if`s with `Classical` instances, `Rat` division: a small tactic)
     tacProof cE "first | rfl | decide | decide +kernel | (simp; done) | grind" 1000
   | "arith_reduction" =>
-    if let some pf ← inCtx (applyLemma ``int_div_mod_red cE) then return some pf
+    -- (the lemma of `mod`, of `div` (its first conjunct `n / m = n / m`), with the sign guard
+    -- evaluated for a numeral divisor, and the total versions' case split; lean-zip, where the
+    -- `div` form fell back to tactics, which do not prove it for a variable divisor)
+    for l in [``int_div_mod_red, ``int_div_red, ``int_mod_red_pos, ``int_div_red_pos,
+        ``int_mod_red_neg, ``int_div_red_neg, ``int_mod_total_red, ``int_div_total_red] do
+      if let some pf ← inCtx (applyLemma l cE) then return some pf
     let ps ← prems.mapM fun (n, _) => rd n
     let goal := ps.foldr (fun p acc => mkForall `h .default p acc) cE
     let some f ← tacProof goal "(intros; first | omega | grind | (simp_all; done))" 1000 | return none
@@ -2636,8 +2641,16 @@ def closedConst (ty v : Expr) (kind : Name) : MetaM Expr := do
         work := work.push g
   let decls := seen.toArray.filterMap lctx.find? |>.qsort (·.index < ·.index)
   let xs := decls.map (·.toExpr)
-  let cty ← mkForallFVars xs ty
-  let cv ← mkLambdaFVars xs v
+  -- (`mkForallFVars` takes the locals' types and values as they are in the context, which can
+  -- have assigned metavariables not instantiated yet: universe levels of `have h : ∀ x, f (id x)
+  -- = 0`, `id.{?u}`, a kernel error "declaration has metavariables"; lean-zip,
+  -- `Tests/ProofReconMVars.lean`. Instantiated after the binding, and nothing unassigned may
+  -- reach the kernel.)
+  let cty ← instantiateMVars (← mkForallFVars xs ty)
+  let cv ← instantiateMVars (← mkLambdaFVars xs v)
+  if cty.hasMVar || cv.hasMVar then
+    let bad := decls.filter fun d => d.type.hasMVar || (d.value?.any (·.hasMVar))
+    throwError "smt proof: unassigned metavariables in the closed proof (locals {bad.map (·.userName)})"
   if cty.hasFVar || cv.hasFVar then
     let rest := (collectFVars (collectFVars {} cv) cty).fvarIds
     throwError "smt proof: free variables after closing the proof: {rest.map (·.name)}"

@@ -356,6 +356,32 @@ theorem int_div_mod_red (n m : Int) : n % m = n - m * (n / m) ∧
     have h2 : n % m < -m := by have := Int.emod_lt n (by omega : m ≠ 0); omega
     rw [Int.mul_add]; omega
 
+/-- `arith_reduction` of `div` (cvc5's `OperatorElim`: the lemma of `mod`, whose quotient is the
+purified `div` term, read back as `n / m`; `Tests/ProofReconMVars.lean`) -/
+theorem int_div_red (n m : Int) : n / m = n / m ∧
+    (m > 0 → m * (n / m) ≤ n ∧ n < m * (n / m + 1)) ∧ (m < 0 → m * (n / m) ≤ n ∧ n < m * (n / m + -1)) :=
+  ⟨rfl, (int_div_mod_red n m).2⟩
+/-- `arith_reduction` of `mod`/`div` by a positive (negative) numeral: the guard evaluated -/
+theorem int_mod_red_pos (n m : Int) (hm : m > 0) :
+    n % m = n - m * (n / m) ∧ m * (n / m) ≤ n ∧ n < m * (n / m + 1) :=
+  ⟨(int_div_mod_red n m).1, (int_div_mod_red n m).2.1 hm⟩
+theorem int_div_red_pos (n m : Int) (hm : m > 0) :
+    n / m = n / m ∧ m * (n / m) ≤ n ∧ n < m * (n / m + 1) :=
+  ⟨rfl, (int_div_mod_red n m).2.1 hm⟩
+theorem int_mod_red_neg (n m : Int) (hm : m < 0) :
+    n % m = n - m * (n / m) ∧ m * (n / m) ≤ n ∧ n < m * (n / m + -1) :=
+  ⟨(int_div_mod_red n m).1, (int_div_mod_red n m).2.2 hm⟩
+theorem int_div_red_neg (n m : Int) (hm : m < 0) :
+    n / m = n / m ∧ m * (n / m) ≤ n ∧ n < m * (n / m + -1) :=
+  ⟨rfl, (int_div_mod_red n m).2.2 hm⟩
+/-- `arith_reduction` of `mod_total`/`div_total` (by zero: `@mod_by_zero`, `@int_div_by_zero`) -/
+theorem int_mod_total_red (n m : Int) :
+    n % m = @ite Int (m = 0) (Classical.propDecidable _) (n % 0) (n % m) := by
+  by_cases h : m = 0 <;> simp [h]
+theorem int_div_total_red (n m : Int) :
+    n / m = @ite Int (m = 0) (Classical.propDecidable _) (n / 0) (n / m) := by
+  by_cases h : m = 0 <;> simp [h]
+
 /-- `arith-int-geq-tighten` (the bounds on `cc` are evaluated by the kernel) -/
 theorem int_geq_tighten (t : Int) (c : Rat) (cc : Int) (h1 : ((cc - 1 : Int) : Rat) < c) (h2 : c ≤ (cc : Rat)) :
     ((t : Rat) ≥ c) = (t ≥ cc) := by

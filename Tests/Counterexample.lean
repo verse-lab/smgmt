@@ -358,6 +358,91 @@ error: smt: the goal is false: kernel-checked counterexample
 #guard_msgs in
 example (Q : Int → Bool → Prop) (h : Q 1 true) (h2 : Q 2 false) : Q 3 true := by smt
 
+-- cvc5 prints a `Bool`-valued function's body with connectives and relations (z3 with `ite`):
+-- they map back to `Bool`'s connectives and `decide` (they were "not representable: (not
+-- _arg_1)", the counterexample not checked)
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  f := fun x => !x
+-/
+#guard_msgs in
+set_option smt.solver "cvc5" in
+example (f : Bool → Bool) (h1 : f false = true) (h2 : f true = false) : f false = false := by smt
+
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  f := fun x => decide (x = 0)
+-/
+#guard_msgs in
+set_option smt.solver "cvc5" in
+example (f : Nat → Bool) (h1 : f 0 = true) (h2 : f 1 = false) : f 2 = true := by smt
+
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  f := fun x y => decide (x = 0) && decide (y = 1)
+-/
+#guard_msgs in
+set_option smt.solver "cvc5" in
+example (f : Nat → Nat → Bool) (h1 : f 0 1 = true) (h2 : f 1 0 = false) (h3 : f 1 1 = false) :
+    f 0 0 = true := by smt
+
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  f := fun x y => if x = true then !y else !x && y
+-/
+#guard_msgs in
+set_option smt.solver "cvc5" in
+example (f : Bool → Bool → Bool) (h1 : f true true = false) (h2 : f true false = true)
+    (h3 : f false true = true) (h4 : f false false = false) : f true true = true := by smt
+
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  f := fun x y => x = true ∧ y = true
+-/
+#guard_msgs in
+set_option smt.solver "cvc5" in
+example (f : Bool → Bool → Prop) (h1 : f true true) (h2 : ¬ f true false) (h3 : ¬ f false true) :
+    f false false := by smt
+
+-- the connectives at `Bool` and `Prop`, n-ary (`xor` left-, `=>` right-associative), and a
+-- relation between formulas (a `Bool` equality; `↔` where an argument is a proposition)
+/--
+info: fun x y => x ^^ y ^^ x
+---
+info: fun x y => !x || (!y || x)
+---
+info: fun x y => decide (x = !y)
+---
+info: fun x y => decide ((x && y) = (x || y))
+---
+info: fun x y => decide (¬x = !y ∧ ¬x = y ∧ ¬(!y) = y)
+---
+info: fun p q => ¬(¬(p ↔ q) ↔ p)
+---
+info: fun p q => p → q → p
+---
+info: fun p q => (p ∧ q ↔ p) ∧ (p ↔ q)
+-/
+#guard_msgs in
+open Lean Meta Smgmt in
+#eval show MetaM Unit from do
+  let parse (s : String) : MetaM SExpr := do
+    let some e := (SExpr.parseAll s).toOption.bind (·[0]?) | throwError "parse"
+    return e
+  let c : Cex.VCtx := { st := {}, defs := {}, reps := {}, elems := {} }
+  let run (ty : Expr) (body : String) : MetaM Unit := do
+    let n := if ty.isProp then (`p, `q) else (`x, `y)
+    withLocalDeclD n.1 ty fun x => withLocalDeclD n.2 ty fun y => do
+      let vars : Std.HashMap String Expr := ({} : Std.HashMap _ _).insert "x" x |>.insert "y" y
+      match ← (Cex.toVal c vars (← parse body) ty).run with
+      | .ok e => logInfo m!"{← mkLambdaFVars #[x, y] e}"
+      | .error e => throwError e
+  for b in ["(xor x y x)", "(=> x y x)", "(= x (not y))", "(= (and x y) (or x y))",
+      "(distinct x (not y) y)"] do
+    run (mkConst ``Bool) b
+  for b in ["(xor x y x)", "(=> x y x)", "(= (and x y) x y)"] do
+    run (mkSort 0) b
+
 -- the array values of z3's models: `(_ as-array k)`, `lambda`, `store`
 /--
 info: fun x => if x = 3 then 7 else 0
@@ -964,5 +1049,326 @@ error: smt: expected a proof, got a term of type
 -/
 #guard_msgs in
 example (hneg : Nat) : ∃ y : Nat, y = hneg := by smt [hneg]
+
+/-! ## Locals with a value: `have` as well as `let`
+
+Lean 4.37's `have` gives a local whose value is *nondependent* (`nondep := true`): the
+elaborator hides it (`LocalDecl.value?`, `isDefEq`, `mkForallFVars` by default), the kernel does
+not (the proof term is `have k := 7; …`). The claim generalised it: `have k : Nat := 7` then
+`smt` on `k = 7` gave "kernel-checked counterexample k := 0", the kernel having checked
+`¬ ∀ k, k = 7`, not the user's goal. Now the value is the problem's (`revealHaves`), and the
+claim is `¬ statement`, the goal with its `let`s and those `have`s as `let`s with their values
+(`CexOrigin.statement`); a `have` of a proof stays a hypothesis. -/
+
+-- the reproduction: proved
+example : True := by
+  have k : Nat := 7
+  have _h : k = 7 := by smt
+  trivial
+
+-- false, no variable left: the claim `¬ (have k := 7; k = 8)` (no value to show)
+/-- error: smt: the goal is false: kernel-checked counterexample -/
+#guard_msgs in
+example : True := by
+  have k : Nat := 7
+  have _h : k = 8 := by smt
+  trivial
+
+-- a variable and a `have` (no `k := 0` any more)
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  x := 0
+-/
+#guard_msgs in
+example (x : Nat) : True := by
+  have k : Nat := 7
+  have _h : x + k = 8 := by smt
+  trivial
+
+-- after the hypotheses, a value that mentions them: `k := x + 1`
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  x := 1
+-/
+#guard_msgs in
+example (x : Nat) (hx : x > 0) : True := by
+  have k : Nat := x + 1
+  have _h1 : k > 1 := by smt
+  have _h2 : k > 2 := by smt
+  trivial
+
+-- nested `have`s (the value of `m` mentions `n`)
+/-- error: smt: the goal is false: kernel-checked counterexample -/
+#guard_msgs in
+example : True := by
+  have n : Nat := 3
+  have m : Nat := n + 2
+  have _h : m = 5 := by smt
+  have _h' : m = 6 := by smt
+  trivial
+
+-- a function as the value
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  x := 0
+-/
+#guard_msgs in
+example (x : Int) : True := by
+  have f : Int → Int := fun y => y + 1
+  have _h : f x > x := by smt
+  have _h' : f x > x + 1 := by smt
+  trivial
+
+-- a `have` of a proposition stays a hypothesis (its value is a proof)
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  x := 4
+-/
+#guard_msgs in
+example (x : Nat) (hx : x > 3) : True := by
+  have h : x > 2 := by omega
+  have _h1 : x > 1 := by smt
+  have _h2 : x > 4 := by smt
+  trivial
+
+-- a proof that is not known yet (`suffices`: a metavariable) or `sorry`: still a hypothesis
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  x := 5
+-/
+#guard_msgs in
+example (x : Nat) (hx : x > 4) : x > 5 := by
+  suffices h : x > 4 by smt
+  exact hx
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  x := 5
+-/
+#guard_msgs in
+example (x : Nat) (hx : x > 3) : x > 5 := by
+  have h : x > 4 := sorry
+  smt
+
+-- `have` in the target (introduced as a `let`), and `let`: as before
+/-- error: smt: the goal is false: kernel-checked counterexample -/
+#guard_msgs in
+example : (have k : Nat := 7; k = 8) := by smt
+example : (have k : Nat := 7; k = 7) := by smt
+/-- error: smt: the goal is false: kernel-checked counterexample -/
+#guard_msgs in
+example : True := by
+  let k : Nat := 7
+  have _h : k = 8 := by smt
+  trivial
+
+-- `obtain`'s locals have no value (the witness is the model's)
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  x := 4
+  k := 5
+-/
+#guard_msgs in
+example (x : Nat) (hx : x > 3) : True := by
+  obtain ⟨k, hk⟩ : ∃ k, k = x + 1 := ⟨_, rfl⟩
+  have _h : k > 5 := by smt
+  trivial
+
+-- an optional parameter is a parameter, not a value: `k := 0` refutes it
+/--
+error: smt: the goal is false: kernel-checked counterexample
+  k := 0
+-/
+#guard_msgs in
+example (k : Nat := 7) : k = 7 := by smt
+
+-- the guard: the statement keeps the `have` (with its value), and the kernel rejects the old,
+-- generalised claim's proof (`¬ ∀ k, k = 8` by `k := 0`) against it, accepts one at `k := 7`
+open Lean Meta Elab Tactic in
+example : True := by
+  have k : Nat := 7
+  run_tac do
+    let g ← getMainGoal
+    g.withContext do
+      let ctx := (← getLCtx).foldl (init := #[]) fun acc d =>
+        if d.isImplementationDetail then acc else acc.push d.fvarId
+      let target ← mkEq (mkFVar ctx[0]!) (mkNatLit 8)
+      let lctx ← getLCtx
+      let insts ← getLocalInstances
+      let o : Smgmt.CexOrigin :=
+        { userLCtx := lctx, userInsts := insts, lctx, insts, ctx, target, intros := #[], body := target }
+      let .ok c ← Smgmt.Cex.Claim.ofOrigin o (fun _ => pure (.ok id)) | throwError "no claim"
+      let .letE _ _ v _ _ := c.statement | throwError "not a `have`: {c.statement}"
+      unless v == mkNatLit 7 do throwError "the value is lost: {c.statement}"
+      let pf (stx : Term) : TacticM Expr := withLCtx {} {} do
+        instantiateMVars (← Term.elabTermAndSynthesize stx none)
+      let old ← pf (← `(fun h : ∀ k : Nat, k = 8 => (absurd (h 0) (by decide) : False)))
+      if old.hasMVar then throwError "metavariables"
+      if (← Smgmt.Cex.kernelCheck (mkNot (← inferType old).bindingDomain!) old).isSome then
+        throwError "the generalised claim itself is wrong"
+      if (← Smgmt.Cex.kernelCheck c.type old).isNone then
+        throwError "the kernel accepted the generalised claim"
+      let new ← pf (← `(fun h : (7 : Nat) = 8 => (absurd h (by decide) : False)))
+      if let some why ← Smgmt.Cex.kernelCheck c.type new then
+        throwError "the kernel rejected the claim at the value: {why}"
+  trivial
+
+/-! ## A local with a value is never quantified over by the claim
+
+`revealHaves` made a `have` a `let` only if `isDefEq (inferType v) type` succeeded at the caller's
+transparency. Under `with_reducible`, `have k : Nat := w7` with `w7 : Word` (`Word := Nat`) failed
+it (as did an irreducible synonym at the default transparency): `k` stayed a `∀` of the claim, the
+solver did not see the value either, and `smt` said "kernel-checked counterexample k := 0" for the
+TRUE goal `k = 7` (the kernel had checked `¬ ∀ k, k = 7`). Now every `have` of a value that is not
+a proof is a `let` of the claim, unconditionally, and `Claim.ofOrigin` refuses a statement that
+quantifies over a local with a value (`CexOrigin.checkStatement`). The solver cannot use the
+value `w7` (an opaque constant of another type): an honest "not checked", no claim. -/
+
+def Word := Nat
+def w7 : Word := (7 : Nat)
+def MyNat := Nat
+def myseven : MyNat := (7 : Nat)
+attribute [irreducible] MyNat
+
+-- the reproductions (true goals): was "kernel-checked counterexample k := 0"
+/-- error: smt: the solver found a counterexample, not checked: the goal is not decidable (no `Decidable` instance) -/
+#guard_msgs in
+example : True := by
+  have k : Nat := w7
+  suffices k = 7 by trivial
+  with_reducible smt
+/-- error: smt: the solver found a counterexample, not checked: the goal is not decidable (no `Decidable` instance) -/
+#guard_msgs in
+example : True := by
+  with_unfolding_all have k : Nat := myseven
+  suffices k = 7 by trivial
+  smt
+-- (native evaluation: was "checked by native evaluation k := 0")
+/-- error: smt: the solver found a counterexample, not checked: the goal is not decidable (no `Decidable` instance) -/
+#guard_msgs in
+example : True := by
+  have k : Nat := w7
+  suffices k = 7 by trivial
+  set_option smt.counterexampleNative true in with_reducible smt
+/-- error: smt: the solver found a counterexample, not checked: the goal is not decidable (no `Decidable` instance) -/
+#guard_msgs in
+example : True := by
+  with_unfolding_all have k : Nat := myseven
+  suffices k = 7 by trivial
+  set_option smt.counterexampleNative true in smt
+-- `with_unfolding_all smt`
+/-- error: smt: the solver found a counterexample, not checked: the goal is not decidable (no `Decidable` instance) -/
+#guard_msgs in
+example : True := by
+  have k : Nat := w7
+  suffices k = 7 by trivial
+  with_unfolding_all smt
+
+-- false variants: no `k := 0` (the claim would have to be about `w7`)
+/-- error: smt: the solver found a counterexample, not checked: the goal is not decidable (no `Decidable` instance) -/
+#guard_msgs in
+example : True := by
+  have k : Nat := w7
+  suffices k = 8 by trivial
+  with_reducible smt
+/-- error: smt: the solver found a counterexample, not checked: the goal is not decidable (no `Decidable` instance) -/
+#guard_msgs in
+example : True := by
+  with_unfolding_all have k : Nat := myseven
+  suffices k = 8 by trivial
+  smt
+
+-- `let`s: the same
+/-- error: smt: the solver found a counterexample, not checked: the goal is not decidable (no `Decidable` instance) -/
+#guard_msgs in
+example : True := by
+  let k : Nat := w7
+  suffices k = 7 by trivial
+  with_reducible smt
+/-- error: smt: the solver found a counterexample, not checked: the goal is not decidable (no `Decidable` instance) -/
+#guard_msgs in
+example : True := by
+  with_unfolding_all let k : Nat := myseven
+  suffices k = 7 by trivial
+  smt
+/-- error: smt: the solver found a counterexample, not checked: the goal is not decidable (no `Decidable` instance) -/
+#guard_msgs in
+example : True := by
+  let k : Nat := w7
+  suffices k = 8 by trivial
+  with_reducible smt
+/-- error: smt: the solver found a counterexample, not checked: the goal is not decidable (no `Decidable` instance) -/
+#guard_msgs in
+example : True := by
+  with_unfolding_all let k : Nat := myseven
+  suffices k = 8 by trivial
+  smt
+
+-- a value the problem can use, under `with_reducible`: proved, or the claim with the value
+example : True := by
+  have k : Nat := 7
+  suffices k = 7 by trivial
+  with_reducible smt
+/-- error: smt: the goal is false: kernel-checked counterexample -/
+#guard_msgs in
+example : True := by
+  have k : Nat := 7
+  suffices k = 8 by trivial
+  with_reducible smt
+
+-- a `have` of a proof whose statement mentions a `have` of a value: a hypothesis of the claim
+-- (`∀ h : k ≤ k + 1, G` refutes `G[pf/h]`: proof irrelevance)
+example : True := by
+  have k : Nat := 7
+  have h : k ≤ k + 1 := Nat.le_succ k
+  suffices k + 1 = 8 by trivial
+  smt
+/-- error: smt: the goal is false: kernel-checked counterexample -/
+#guard_msgs in
+example : True := by
+  have k : Nat := 7
+  have h : k ≤ k + 1 := Nat.le_succ k
+  suffices k + 1 = 9 by trivial
+  smt
+
+-- a value that mentions a cleared local (Lean's `clear` leaves it): the problem does not use it,
+-- the claim's statement mentions the cleared local, so there is no claim (was: "unknown free
+-- variable")
+/--
+error: smt: the solver found a counterexample, not checked: the goal depends on a local that is not its own
+  k := 0
+-/
+#guard_msgs in
+example (x : Nat) : True := by
+  have k : Nat := x + 1
+  clear x
+  suffices _h : 0 < k by trivial
+  smt
+
+-- the defence: `Claim.ofOrigin` refuses a statement that quantifies over a local with a value
+-- (`CexOrigin.checkStatement`), however it was built; it accepts `CexOrigin.statement`
+open Lean Meta Elab Tactic in
+example : True := by
+  have k : Nat := w7
+  have h : k = k := rfl
+  run_tac do
+    let g ← getMainGoal
+    g.withContext do
+      let ctx := (← getLCtx).foldl (init := #[]) fun acc d =>
+        if d.isImplementationDetail then acc else acc.push d.fvarId
+      let target ← mkEq (mkFVar ctx[0]!) (mkNatLit 7)
+      let lctx ← getLCtx
+      let insts ← getLocalInstances
+      let o : Smgmt.CexOrigin :=
+        { userLCtx := lctx, userInsts := insts, lctx, insts, ctx, target, intros := #[], body := target }
+      -- (the default `mkForallFVars`: both `have`s become `∀`s)
+      let generalised ← mkForallFVars (ctx.map mkFVar) target
+      unless generalised.isForall do throwError "not generalised: {generalised}"
+      if (← o.checkStatement generalised).isNone then
+        throwError "a statement quantifying over `k := w7` was accepted"
+      let s ← o.statement
+      if let some why ← o.checkStatement s then throwError "the statement was refused: {why}"
+      -- (`k` a `let`, the proof `h` a hypothesis)
+      let .letE _ _ _ (.forallE _ _ _ _) _ := s | throwError "unexpected statement: {s}"
+  trivial
 
 end CounterexampleTests

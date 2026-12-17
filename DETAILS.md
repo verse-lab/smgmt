@@ -146,7 +146,14 @@ fallback tactic, default 2000; 500 in `auto`), `smt.proofMaxSteps` (fail fast on
 certificates, default 8000), `smt.autoProofMaxSteps` (`auto`: larger certificates only after the
 instance route, default 3000), `smt.proofAuxSteps` (every step an auxiliary theorem, default false);
 trace `trace.smgmt.proof`; `SMT_PROOF_DUMP=<file>` writes the certificate. Tests:
-`Tests/ProofRecon.lean`.
+`Tests/ProofRecon.lean`. The closed proof sent to the kernel is instantiated after it is
+closed over the goal's locals, whose types can have assigned metavariables not yet instantiated
+(`have h : ∀ x, f (id x) = 0`: `id.{?u}`); one with unassigned metavariables fails before the
+kernel, naming the locals (before: "(kernel) declaration has metavariables", lean-zip); a
+step whose lemma or tactic leaves a metavariable, also a universe level, fails at that step.
+`arith_reduction` has a lemma for each form cvc5 gives: `mod` and `div` (`n / m = n / m ∧ …`),
+with the sign guard evaluated for a numeral divisor, and the total versions' case split (before,
+the `div` form fell to tactics, which fail for a variable divisor; `Tests/ProofReconMVars.lean`).
 
 The solver is an **untrusted oracle**. Nothing it says is believed. The instance pipeline:
 
@@ -176,8 +183,16 @@ The solver is an **untrusted oracle**. Nothing it says is believed. The instance
    and without them 7 goals were lost; see *Benchmarks* for the result.
    **Preprocess.** `intros`; existential hypotheses are destructured (witnesses become constants);
    an existential goal `∃ x, B` is replaced by `False` plus the hypothesis `∀ x, ¬ B`, so the
-   solver's instances of it are the witnesses. `let`s and let-bound locals are zeta-reduced, and
-   projections of constructor applications are reduced (`(Bg.mk wb member ax).wb n` ↦ `wb n`, also
+   solver's instances of it are the witnesses. `let`s and let-bound locals are zeta-reduced — also
+   the `have`s of the context whose value is not a proof: Lean 4.37's `have` gives a local with a
+   *nondependent* value, which `value?`, `isDefEq`, `zetaReduce` and `mkForallFVars` treat as no
+   value by default, but which the kernel substitutes (`have k := 7; …`); at the entry
+   `revealHaveValues` makes them `let`s (unconditionally, unless the value mentions a local that
+   is gone, as `clear` and `cases` leave them; `revealHaves`), so `have k :
+   Nat := 7` then `smt` proves `k = 7` (it was an unconstrained constant, "refuted" by `k := 0`,
+   `Tests/Translate.lean`). A `have h : P := pf` stays a hypothesis (the proof says nothing more,
+   and may be a metavariable, `suffices h : P by smt`, or `sorry`).
+   Projections of constructor applications are reduced (`(Bg.mk wb member ax).wb n` ↦ `wb n`, also
    class projections of an instance built by `{ wb := … }`: Veil's SCP `byzantine_step` VCs were
    `sat` with the two as different atoms; `Tests/ProjCtor.lean`), definitionally, in the goal, the
    hypotheses and all facts.
@@ -273,6 +288,16 @@ The solver is an **untrusted oracle**. Nothing it says is believed. The instance
      `<`/`≤` (unsigned), `BitVec.ult`/`ule`/`slt`/`sle`; solver constants (`#b01`) map back to
      literals, and `grind` replays literals, the ring operations and the orders. (Before, `BitVec`
      was an abstract sort with opaque literals: `(0 : BitVec 1) ≠ 1` was `sat`; `Tests/BitVec.lean`.)
+     `x.toNat` is `(bv2nat x)`, and `BitVec.ofNat w n`, `(n : BitVec w)` and `(OfNat.ofNat n : BitVec
+     w)` with a non-literal `n` are `((_ int2bv w) n)` (the spellings cvc5 1.3.2 and z3 4.13.3 both
+     accept), so the solver knows `x.toNat < 2 ^ w` and how `toNat` commutes with the operations
+     (before, `BitVec.toNat` was an uninterpreted function: `x.toNat < 256` for `x : BitVec 8` was
+     `sat`; `Tests/BitVecToNat.lean`). The instance route replays these (`grind` knows `toNat` of
+     the operations; the prelude rewrites with `BitVec.toNat_ofNat` and `BitVec.natCast_eq_ofNat`).
+     The certificate route does not: it has no readings of bitvector operators (cvc5's proofs
+     bitblast, often 10⁵ steps), so `auto` goes on to the instance route. With `smt.portfolio false`
+     such goals are slow (cvc5 is run with proofs, and a bitblasting proof of a 32-bit `+` is ~6 MB
+     of output to parse: ~18 s); with the portfolio z3 answers first.
      `Rat` is SMT `Real` (`+ - * / ⁻¹`, `x / 0 = 0`, `<`, `≤`, `min`/`max`, numerals, casts from
      `Nat`/`Int`): SMT-LIB has no rationals, and `Real` keeps the solvers' arithmetic decision
      procedures. ℚ and ℝ agree on linear arithmetic (both are models of the complete theory of
@@ -579,7 +604,11 @@ final, and an `unsat` path is unchanged: nothing is computed before the attempt 
 * **Mapping back** (`Cex.toVal`): numerals at `Int`, `Nat` (non-negative), `Rat` (`(/ 1 3)`) and
   `BitVec w`; `true`/`false` at `Bool` and `Prop`; a local function's `define-fun` as `fun x y =>
   …` with `if`, `=`, comparisons, connectives and arithmetic (z3's auxiliary functions `f!1`
-  inlined). Function values: SMT arrays (`smt_sort … "(Array Int Int)"`) — `store` chains over
+  inlined); at `Bool` (cvc5 prints a `Bool`-valued body with connectives, `(not x)`, z3 with
+  `ite`) the connectives are `Bool`'s (`!`, `&&`, `||`, `xor`; `=>` as `!a || b`) and a relation
+  is `decide` of the proposition (`fun x => decide (x = 0)`; they were "not representable", the
+  counterexample not checked), at `Prop` the propositional ones (`xor` as `¬(a ↔ b)`; n-ary
+  `xor` left-, `=>` right-associative). Function values: SMT arrays (`smt_sort … "(Array Int Int)"`) — `store` chains over
   `((as const (Array …)) v)` (cvc5, z3), z3's `(_ as-array k)` and `lambda` — become `fun x => if
   x = 3 then 7 else 0` at a Lean type that unfolds to a function type (`def Mem := Int → Int`);
   an element of a function sort (`Fun_Int_Int`, the encoding of higher-order values: `F true` for
@@ -609,7 +638,23 @@ final, and an `unsat` path is unchanged: nothing is computed before the attempt 
   of candidate values: the check below is the same.
 * **The check** (`Cex.validate`) is against the goal as the user stated it (`CexOrigin`, recorded
   at the tactic's entry, whose `intros` makes the target's binders locals of every preprocessed
-  goal), not against the goal the solver saw (after `preprocess`, the splits and normalisation:
+  goal; the kernel-checked claim is `¬ CexOrigin.statement`, built in that one place from the
+  entry's context: every local with a value — a `let`, a `have` of a value that is not a proof
+  (`revealHaves`) — is a `let` of it with that value, the others `∀`s. `mkForallFVars` by
+  default makes a `have` a `∀`: `have k : Nat := 7` then `smt` on `k = 8`, or even on `k = 7`,
+  was "kernel-checked counterexample k := 0", the kernel having checked `¬ ∀ k, k = 7`. No
+  check decides whether a value is kept: one did (`isDefEq` of the value's type and the local's,
+  at the caller's transparency), and failed for `have k : Nat := w7` (`w7 : Word`, `Word := Nat`)
+  under `with_reducible`, or for an irreducible synonym, so that the claim generalised `k` and
+  `smt` said "kernel-checked counterexample k := 0" on the true `k = 7`. An ill-typed value would
+  only make the kernel reject the claim. A `have h : P := pf` stays a hypothesis `∀ h : P` of the
+  statement: by proof irrelevance `∀ h : P, G` holds iff `G[pf/h]` does, also when `P` mentions
+  `let`s and later values mention `h`. Where the claim is formed (`Claim.ofOrigin`),
+  `CexOrigin.checkStatement` refuses a statement that binds a non-proof local with a value by `∀`
+  (the statement has one binder per local, unused `let`s too), whatever built it. The
+  claim's proof uses the statement zeta-reduced, and the kernel checks it against the statement
+  itself: a proof for another statement is rejected, `Tests/Counterexample.lean`), not against
+  the goal the solver saw (after `preprocess`, the splits and normalisation:
   a split goal's or a destructured `∃`'s new locals are not the user's). Every local of the
   user's goal needs a value: the model's (for the locals the preprocessed goal kept), a
   synthesised instance, or — for a local in neither a hypothesis nor the goal at the values,
@@ -747,8 +792,18 @@ functions uninterpreted symbols (`Std.HashMap K V`, `insert`, `m[k]?`).
   a.size), 0 ≤ a[j]`); an equality of proofs (`h1 = h2`, `HEq h1 h2` of one proposition) is
   `true` and `h1 ≠ h2` is `false`, by proof irrelevance; type indices (`n` in `Fin.isLt : ∀ {n} (i : Fin n), ↑i < n`) are
   instantiated like types; lambdas get β-axioms (`xs.filter (fun x => x > 0)`); arithmetic on
-  literals is evaluated (`2 ^ 3`, `12 &&& 10`, shifts).
+  literals is evaluated (`2 ^ 3`, `12 &&& 10`, shifts); `OfNat.ofNat n` with a non-literal
+  `n` (`UInt32.toNat_ofNat : (OfNat.ofNat n : UInt32).toNat = n % 2 ^ 32`, whose instance
+  `UInt32.instOfNat n` depends on `n`) has its instance unfolded (`UInt32.ofNat n`; `ofNatUnfold?`),
+  and each literal of another than the native types whose instance unfolds to such a function
+  gets the proved link `(255 : UInt32) = UInt32.ofNat 255` (by `rfl`, `addOfNatLinks`; before, such
+  facts were dropped; `Tests/OfNatFacts.lean`).
 * A given fact that cannot be used is reported: `warning: smt: the given fact … is not used: …`.
+  A failing call also names such facts (those that no problem of the call used) in its error,
+  after the reason of the failure (`sat`, the counterexample, `unknown`, the budget, the
+  reconstruction): the warning is logged while an attempt translates its problem, and a failed
+  attempt's messages are dropped with its state (`Budget.unusedFacts`; before, a `sat` after a
+  dropped `UInt32.toNat_ofNat` read as if the lemma had been used; `Tests/UnusedFacts.lean`).
 
 **2. Declarative interpretation (no meta-programming).**
 ```lean

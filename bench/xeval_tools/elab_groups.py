@@ -1,6 +1,6 @@
 """Per-preamble-group elaboration check (preambles of different source files may clash, so the
 single-file `run.py --elab-check` does not apply). Checks every statement with `sorry` on
- (a) v4.37.0-rc1 core only (grind's setting), (b) v4.37.0-rc1 + `import Smgmt`, (c) v4.36.0 + `import Smt`."""
+ (a) v4.37.0 core only (grind's setting), (b) v4.37.0 + `import Smgmt`, (c) v4.36.0 + `import Smt`."""
 import sys, os, re, subprocess, json
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -25,7 +25,7 @@ def check(args):
     gi, uses, ps = args
     res = {}
     for tag, hdr, cwd, d, cmdf in [
-        ("core37", "", None, scratch, lambda f: R.toolchain_lean("v4.37.0-rc1") + [str(f)]),
+        ("core37", "", None, scratch, lambda f: R.toolchain_lean("v4.37.0") + [str(f)]),
         ("smgmt37", "import Smgmt\n", R.ROOT, R.ROOT / "Bench" / "Gen" / "xeval_elab", lambda f: ["lake", "env", "lean", os.path.relpath(f, R.ROOT)]),
         ("smt36", "import Smt\n", R.LEANSMT, R.LEANSMT / "LeanSmtBench" / "Gen" / "xeval_elab", lambda f: ["lake", "lean", os.path.relpath(f, R.LEANSMT)]),
     ]:

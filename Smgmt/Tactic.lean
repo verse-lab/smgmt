@@ -327,14 +327,47 @@ def logWarningOnce (msg : MessageData) : CoreM Unit := do
 
 /-- A warning that the user-given fact `o` is not used, and why (the text avoids the string
 `error:`, which would read as an error in logs). -/
-def warnUnusedFact (o : Origin) (why : MessageData) : MetaM Unit := do
+def warnUnusedFact (o : Origin) (why : MessageData) (bud? : Option Budget := none) : MetaM Unit := do
   let why := ((← why.toString).replace "error:" "error -")
   logWarningOnce m!"smt: the given fact {o} is not used: {why}"
+  -- (also for the call's error message, if it fails: the warning is dropped with the state of a
+  -- failed attempt, `Budget.unusedFacts`)
+  if let some bud := bud? then
+    let key ← (m!"{o}").toString
+    bud.unusedFacts.modify fun us => if us.any (·.1 == key) then us else us.push (key, m!"{why}")
+
+/-- Record that the user-given fact `o` is used by a problem of the call (`Budget.usedFacts`). -/
+def noteUsedFact (o : Origin) (bud? : Option Budget) : MetaM Unit := do
+  if let some bud := bud? then
+    let key ← (m!"{o}").toString
+    bud.usedFacts.modify (·.insert key)
+
+/-- The note on the user-given facts that no problem of the call used (`Budget.unusedFacts`),
+for the call's error message; `none` if there are none. -/
+def unusedFactsNote (bud : Budget) : IO (Option MessageData) := do
+  let used ← bud.usedFacts.get
+  let us := (← bud.unusedFacts.get).filter (!used.contains ·.1)
+  if us.isEmpty then return none
+  let mut lines := #[]
+  for (o, why) in us do
+    lines := lines.push m!"the given fact {o} is not used: {((← why.toString).dropPrefix "smt: ").toString}"
+  return some (MessageData.joinSep lines.toList "\n")
+
+/-- `x`, whose failure (not an interrupt) also names the user-given facts that no problem of
+the call could use, and why (`unusedFactsNote`): the warnings on them are logged in attempts
+whose state a failure drops, and without them a `sat` after a dropped lemma reads as if the
+lemma had been used. -/
+def withUnusedFactsNote {α : Type} (bud : Budget) (x : TacticM α) : TacticM α :=
+  tryCatchRuntimeEx x fun ex => do
+    if ex.isInterrupt || ex.isRuntime then throw ex
+    let some note ← unusedFactsNote bud | throw ex
+    throw (.error ex.getRef m!"{ex.toMessageData}\n{note}")
 
 /-- Build the SMT-LIB script. `userGiven`: facts the user named explicitly, which get a warning
 if they cannot be translated. The proved facts that handlers add (`addFact`) are translated
 after the others. -/
-def buildProblem (goalTy : Expr) (facts : Array Fact) (userGiven : Fact → Bool := fun _ => false) :
+def buildProblem (goalTy : Expr) (facts : Array Fact) (userGiven : Fact → Bool := fun _ => false)
+    (bud? : Option Budget := none) :
     TransM (Array NamedFact × Array SExpr) := do
   let mut named := #[]
   let mut asserts := #[]
@@ -357,10 +390,11 @@ def buildProblem (goalTy : Expr) (facts : Array Fact) (userGiven : Fact → Bool
         let s ← transFact f.type nm
         named := named.push { name := nm, fact := f }
         asserts := asserts.push (.list [.atom "assert", s])
+        if userGiven f then noteUsedFact f.origin bud?
       catch ex =>
         set saved
         trace[smgmt] "dropping {f.origin}: {ex.toMessageData}"
-        if userGiven f then warnUnusedFact f.origin ex.toMessageData
+        if userGiven f then warnUnusedFact f.origin ex.toMessageData bud?
     else if !goalDone then
       goalDone := true
       unless goalTy.isFalse do
@@ -372,6 +406,7 @@ def buildProblem (goalTy : Expr) (facts : Array Fact) (userGiven : Fact → Bool
     else
       -- facts added by handlers during the translation, and extensionality of lambdas
       discard addExtFacts
+      discard addOfNatLinks
       let extra := (← get).extraFacts
       let known := facts.filterMap fun f => if f.origin matches .term _ then some f.proof else none
       let new ← extra.filterM fun p => return !known.contains p
@@ -554,6 +589,18 @@ private partial def negExistsGoal (goal hng : Expr) : MetaM (Option (Expr × Exp
         let ty ← mkForallFVars xs (mkNot e)
         return some (ty, prf)
   go goal #[] #[]
+
+/-- The goal `g` with the `have`s of its context whose values `smt` uses made `let`s
+(`revealHaves`): their values are the problem's (the translation zeta-reduces them, as a `let`'s),
+and the replay (`grind`, the instances) sees them too: `have k : Nat := 7` then `smt` proves
+`k = 7`, rather than "refuting" it by `k := 0`. The new goal has the same locals (the same
+`FVarId`s) and is assigned to `g`. -/
+def revealHaveValues (g : MVarId) : MetaM MVarId := g.withContext do
+  let (lctx, changed) ← revealHaves (← getLCtx) (wellScopedOnly := true)
+  unless changed do return g
+  let g' ← mkFreshExprMVarAt lctx (← getLocalInstances) (← g.getType) .syntheticOpaque (← g.getTag)
+  g.assign g'
+  return g'.mvarId!
 
 /-- Zeta-reduce `e`: `let` expressions and let-bound local variables are replaced by their
 values. (Lean elaborates list literals of more than ~32 elements into nested `let`s.) -/
@@ -1494,7 +1541,7 @@ def evalSmtMain (only : Bool) (args : Array Term) (solver : Solver) (g : MVarId)
       selectLemmas userNames base (relevance := false) (rounds := r)
     for n in userNames do
       unless forcedLemmas.any (·.origin == .const n) do
-        warnUnusedFact (.const n) m!"no instance at the types of the problem"
+        warnUnusedFact (.const n) m!"no instance at the types of the problem" bud
     -- (the user-given lemmas are part of the problem for the relevance filter)
     let lemmas ← profiled plog s!"{pfx}relevance+mono" <|
       selectLemmas cands (base ++ forcedLemmas) (rounds := r) (strict := strict) (always := always)
@@ -1522,7 +1569,7 @@ def evalSmtMain (only : Bool) (args : Array Term) (solver : Solver) (g : MVarId)
       | .const n => userNames.contains n
       | o => userFacts.any (·.origin == o)
     let ((named, asserts), st) ← profiled plog s!"{pfx}translate ({facts.size} facts)" <|
-      (buildProblem goalTy facts userGiven).run { replayRules, replayTactics }
+      (buildProblem goalTy facts userGiven bud).run { replayRules, replayTactics }
     if (← IO.getEnv "SMT_PROOF_DEBUG").isSome then Smgmt.Proof.dbgLog s!"[{← IO.monoMsNow}] translated"
     let script := renderScript st asserts solver
     trace[smgmt.script] "{script}"
@@ -2141,21 +2188,25 @@ def evalSmtCore (only : Bool) (args : Array Term) : TacticM Unit := do
   let bud ← Budget.new (smt.budget.get opts) (smt.timeout.get opts)
   let plog ← IO.mkRef (#[] : Array (String × Float))
   let tStart ← IO.monoNanosNow
-  let gUser ← getMainGoal
-  let rest := (← getGoals).filter (· != gUser)
+  let gEntry ← getMainGoal
+  let rest := (← getGoals).filter (· != gEntry)
   -- the goal as the user stated it, which a counterexample must refute (`CexOrigin`): its binders
   -- introduced here, once, so that they are locals of every preprocessed goal (whose
   -- preprocessing starts with `intros` anyway)
-  let (ctx, target) ← gUser.withContext do
+  let (userLCtx, userInsts, ctx, target) ← gEntry.withContext do
     let ctx := (← getLCtx).foldl (init := #[]) fun acc d =>
       if d.isImplementationDetail then acc else acc.push d.fvarId
-    return (ctx, ← instantiateMVars (← gUser.getType))
+    return (← getLCtx, ← getLocalInstances, ctx, ← instantiateMVars (← gEntry.getType))
+  -- (the values of the `have`s of the context, which the kernel knows: `let`s for the problem)
+  let gUser ← revealHaveValues gEntry
   let (introduced, g0) ← gUser.intros
   setGoals (g0 :: rest)
   let origin ← g0.withContext do
-    return { lctx := ← getLCtx, insts := ← getLocalInstances, ctx, target, intros := introduced,
-             body := ← instantiateMVars (← g0.getType) : CexOrigin }
+    return { userLCtx, userInsts, lctx := ← getLCtx, insts := ← getLocalInstances, ctx, target,
+             intros := introduced, body := ← instantiateMVars (← g0.getType) : CexOrigin }
   let bud := { bud with origin := some origin }
+  -- (a failure names the given facts that no problem used, `unusedFactsNote`)
+  withUnusedFactsNote bud do
   try
     let trust := smt.trust.get opts
     let recMode := smt.reconstruction.get opts

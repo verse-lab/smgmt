@@ -36,8 +36,14 @@ def minPhaseMs : Nat := 50
 /-- The goal as the user stated it, at the tactic's entry: what a counterexample must refute
 (`Smgmt/Counterexample.lean`). Its binders are introduced once, at the entry (`intros`), so that
 they are locals of every preprocessed goal: `ctx` and then `intros` are the locals the claim
-`¬ ∀ ctx, target` quantifies over (the target being `∀ intros, body`). -/
+`¬ ∀ ctx, target` quantifies over (the target being `∀ intros, body`) — except the locals whose
+value the problem has (`let`, and `have` of a value that is not a proof, `revealHaves`), which
+stay `let`s with their values (`statement`). -/
 structure CexOrigin where
+  /-- the user's local context, as it was at the tactic's entry (before anything changed it:
+  the values of `have`s revealed, `intros`) -/
+  userLCtx : LocalContext
+  userInsts : LocalInstances
   /-- the local context after `intros` (the user's locals, then the introduced ones) -/
   lctx : LocalContext
   insts : LocalInstances
@@ -49,6 +55,79 @@ structure CexOrigin where
   intros : Array FVarId
   /-- the target after `intros` -/
   body : Expr
+
+/-- Whether the local `d` is a proof (its type a proposition): such a local is never made a `let`
+(`revealHaves`). Decided at `.all` transparency, independently of the caller's: a proposition
+behind an irreducible synonym is one too. (A wrong `false` only makes a proof a `let`, which is
+safe; `true` means that the type is a proposition.) -/
+def isProofLocal (d : LocalDecl) : MetaM Bool :=
+  Meta.withTransparency .all (Meta.isProp d.type)
+
+/-- The local context `lctx` (the current one) with every `have` of a value that is not a proof
+made a `let`, and whether there were any. Lean 4.37's `have` (tactic and term) gives a local with
+a *nondependent* value (`nondep := true`), which `LocalDecl.value?`, `isLet`, `zetaReduce`,
+`isDefEq` and `mkForallFVars` treat as a local without a value by default; but the proof term
+binds it by `have k := 7; …`, whose value the kernel substitutes (it does not distinguish `have`
+from `let`). Unconditionally: the elaborator checked the value against the type, and whether a
+check here succeeds must not decide what the claim of a counterexample says (a check of
+`isDefEq (inferType v) type` at the caller's transparency failed for `have k : Nat := w7` with
+`w7 : Word`, `Word := Nat`, under `with_reducible`; the local then stayed a `∀` of the claim, which
+`k := 0` "refuted" although the goal `k = 7` is true). Were a value ever ill-typed, the kernel
+rejects the claim built on it: then nothing is claimed. A `have h : P := pf` stays a hypothesis
+`h : P` (`isProofLocal`): by proof irrelevance `∀ h : P, G` holds iff `G[pf/h]` does (`h` and
+`pf` are definitionally equal, also in the values and types of later locals), so a refutation of
+the one is one of the other; and the proof may not be known yet (`suffices h : P by smt`: a
+metavariable) or be `sorry`. With `wellScopedOnly` (the problem, `revealHaveValues`), a value
+that mentions a local not in `lctx` (Lean's `clear` leaves such values) stays hidden: the
+problem cannot use it; the claim (`CexOrigin.statement`) then mentions that local, and there is no
+claim. The rule for both the problem and the claim of a counterexample. -/
+def revealHaves (lctx : LocalContext) (wellScopedOnly := false) : MetaM (LocalContext × Bool) := do
+  let mut out := lctx
+  let mut changed := false
+  for d in lctx do
+    if d.isImplementationDetail || !d.isNondep then continue
+    let some v := d.value? (allowNondep := true) | continue
+    if ← isProofLocal d then continue
+    if wellScopedOnly && (v.find? fun e => e.isFVar && !lctx.contains e.fvarId!).isSome then continue
+    out := out.modifyLocalDecl d.fvarId (·.setNondep false)
+    changed := true
+  return (out, changed)
+
+/-- The user's goal as a closed proposition, the one statement that a counterexample refutes:
+`∀ x₁ … xₙ, target` over the user's locals `ctx` in their context at the tactic's entry
+(`userLCtx`), each local with a value (a `let`; a `have` of a value that is not a proof,
+`revealHaves`) a `let` with that value, the others (a `have` of a proof among them) `∀`s.
+(By default `mkForallFVars` makes every `have` a `∀`, and `∀ k, k = 7` is not the goal `k = 7` of
+`have k : Nat := 7`.) One binder for each local of `ctx`, in order (unused `let`s too), so that
+`checkStatement` can check this. The kernel-checked claim is `¬` this, verbatim (`Cex.Claim`): a
+proof built for another statement (a value quantified over, a hypothesis dropped) is rejected by
+the kernel. May contain free variables (implementation details) or metavariables: then there is
+no claim. -/
+def CexOrigin.statement (o : CexOrigin) : MetaM Expr :=
+  Meta.withLCtx o.userLCtx o.userInsts do
+    let (lctx, _) ← revealHaves o.userLCtx
+    Meta.withLCtx lctx o.userInsts do
+      instantiateMVars (← Meta.mkForallFVars (o.ctx.map mkFVar) (← instantiateMVars o.target)
+        (usedLetOnly := false))
+
+/-- The check, where the claim of a counterexample is formed (`Cex.Claim.ofOrigin`), that its
+statement `s` (`statement`) quantifies over no local that has a value: `s` has one binder for
+each local of `ctx`, in order, and that of a local with a value (`value? (allowNondep := true)`),
+unless it is a proof (`isProofLocal`), is a `let`. Independent of how `statement` is built: a
+local with a value that is a `∀` of the claim would make the claim one about every value of the
+local, not the user's goal. `none` if it holds, otherwise why not. -/
+def CexOrigin.checkStatement (o : CexOrigin) (s : Expr) : MetaM (Option MessageData) :=
+  Meta.withLCtx o.userLCtx o.userInsts do
+    let mut s := s
+    for id in o.ctx do
+      let some d := o.userLCtx.find? id | return some m!"a local of the goal is missing"
+      let isLet ← match s with
+        | .letE _ _ _ b _ => s := b; pure true
+        | .forallE _ _ b _ => s := b; pure false
+        | _ => return some m!"the statement does not bind `{d.userName}`"
+      if !isLet && (d.value? (allowNondep := true)).isSome && !(← isProofLocal d) then
+        return some m!"the statement quantifies over `{d.userName}`, which has a value"
+    return none
 
 /-- The time budget of one `smt` call. -/
 structure Budget where
@@ -105,6 +184,11 @@ structure Budget where
   unknownRef : IO.Ref (Option (String × MetaM (Option MessageData)))
   /-- the goal as the user stated it (`evalSmtCore`), for counterexamples -/
   origin : Option CexOrigin := none
+  /-- the user-given facts that a problem of this call could not use, with the reason (the
+  first one), and those that a problem used: a failing call names the facts in the first and
+  not in the second (`evalSmtCore`), whose warnings the restored states of its attempts drop -/
+  unusedFacts : IO.Ref (Array (String × MessageData))
+  usedFacts : IO.Ref (Std.HashSet String)
 
 namespace Budget
 
@@ -115,7 +199,8 @@ def new (budgetS timeoutS : Nat) : IO Budget := do
            answers := ← IO.mkRef {}, unknowns := ← IO.mkRef {}, originalWins := ← IO.mkRef false, provedRef := ← IO.mkRef false,
            deferredRef := ← IO.mkRef false, wholeFirstRef := ← IO.mkRef false,
            proofDeadRef := ← IO.mkRef none, cexCache := ← IO.mkRef {},
-           unknownRef := ← IO.mkRef none }
+           unknownRef := ← IO.mkRef none, unusedFacts := ← IO.mkRef #[],
+           usedFacts := ← IO.mkRef {} }
 
 def deadline (b : Budget) : Nat := b.start + b.totalMs
 

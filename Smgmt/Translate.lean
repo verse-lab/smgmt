@@ -181,6 +181,13 @@ structure TransState where
   casts : Std.HashMap (SExpr × SExpr) (String × String) := {}
   /-- The axioms of the conversions sent so far (`castTo`). -/
   castAxioms : Std.HashSet SExpr := {}
+  /-- The functions that `OfNat.ofNat` applications with a non-literal value were unfolded to
+  (`UInt32.ofNat` from `UInt32.instOfNat n`; `ofNatUnfold?`), and the ground literals of other
+  types than the native ones, translated as constants: each literal whose instance unfolds to
+  one of the functions gets the proved link `lit = f k` (`addOfNatLinks`). -/
+  ofNatFuns : Std.HashSet Name := {}
+  ofNatLits : Array Expr := #[]
+  ofNatLinked : Std.HashSet Expr := {}
 
 abbrev TransM := StateRefT TransState MetaM
 
@@ -1192,6 +1199,19 @@ partial def addMatchEqns (e : Expr) (c : Name) (us : List Level) : TransM Unit :
       trace[smgmt] "equation {eqn} of {c}: {ex.toMessageData}"
       s.restore
 
+/-- `@OfNat.ofNat α n inst` with the instance unfolded (`UInt32.instOfNat n` gives
+`UInt32.ofNat n`, `BitVec.instOfNat` gives `BitVec.ofNat w n`, `instOfNatNat n` gives `n`), raw
+literals in the result as `OfNat` numerals; `none` if the instance does not unfold or gives an
+`OfNat.ofNat` again. -/
+def ofNatUnfold? (e : Expr) : MetaM (Option Expr) := do
+  unless e.isAppOfArity ``OfNat.ofNat 3 do return none
+  let some u ← unfoldProjInst? e | return none
+  let u ← instantiateMVars u
+  if u.isAppOf ``OfNat.ofNat then return none
+  return some <| u.replace fun x => match x with
+    | .lit (.natVal k) => some (mkNatLit k)
+    | _ => none
+
 /-- `op a b` on two `Nat` literals `a`, `b` (bitwise operations, shifts), if `op` gives a value. -/
 def natLitOp (trans : Expr → TransM SExpr) (α β γ a b : Expr) (op : Nat → Nat → Option Nat) :
     TransM (Option SExpr) := do
@@ -1874,6 +1894,9 @@ partial def bvApp? (trans : Expr → TransM SExpr) (e : Expr) : TransM (Option S
   let natLit? (n : Expr) : MetaM (Option Nat) := do
     let n ← instantiateMVars n
     return n.rawNatLit? <|> n.nat?
+  -- (rewrite rules of the replay, `usedInlines`)
+  let useRules (ls : Array Name) : TransM Unit := modify fun st =>
+    { st with usedInlines := ls.foldl (fun acc l => if acc.contains l then acc else acc.push l) st.usedInlines }
   match e.getAppFnArgs with
   | (``OfNat.ofNat, #[α, n, _]) =>
     let some w ← bitVecWidth? α | return none
@@ -1881,8 +1904,22 @@ partial def bvApp? (trans : Expr → TransM SExpr) (e : Expr) : TransM (Option S
     return some (bvLit w k)
   | (``BitVec.ofNat, #[w, n]) =>
     let some w ← bitVecWidth? (mkApp (mkConst ``BitVec) w) | return none
-    let some k ← natLit? n | return none
-    return some (bvLit w k)
+    if let some k ← natLit? n then return some (bvLit w k)
+    -- (`n mod 2 ^ w` in both; also `(OfNat.ofNat n : BitVec w)`, whose instance unfolds to it;
+    -- the replay rewrites `(BitVec.ofNat w n).toNat` with `BitVec.toNat_ofNat`, which `grind`
+    -- does not know)
+    useRules #[``BitVec.toNat_ofNat]
+    return some (.list [.list [.atom "_", .atom "int2bv", SExpr.num w], ← trans n])
+  -- `(n : BitVec w)`: `BitVec.ofNat w n` (`BitVec.natCast_eq_ofNat`)
+  | (``Nat.cast, #[α, _, n]) | (``NatCast.natCast, #[α, _, n]) =>
+    let some w ← bitVecWidth? α | return none
+    if let some k ← natLit? n then return some (bvLit w k)
+    useRules #[``BitVec.natCast_eq_ofNat, ``BitVec.toNat_ofNat]
+    return some (.list [.list [.atom "_", .atom "int2bv", SExpr.num w], ← trans n])
+  -- `x.toNat` (`x.toNat < 2 ^ w`, and how it commutes with the operations, are the solver's)
+  | (``BitVec.toNat, #[w, x]) =>
+    unless (← bitVecWidth? (mkApp (mkConst ``BitVec) w)).isSome do return none
+    return some (.list [.atom "bv2nat", ← trans x])
   | (``HAdd.hAdd, #[α, β, γ, _, a, b]) => if (← hom α β γ).isSome then bin "bvadd" a b else return none
   | (``HSub.hSub, #[α, β, γ, _, a, b]) => if (← hom α β γ).isSome then bin "bvsub" a b else return none
   | (``HMul.hMul, #[α, β, γ, _, a, b]) => if (← hom α β γ).isSome then bin "bvmul" a b else return none
@@ -2050,11 +2087,28 @@ partial def builtinHandler : TermHandler := fun trans e => do
     let i' ← trans i
     return some (.list [.atom "ite", .list [.atom ">=", i', .atom "0"], i', .list [.atom "-", i']])
   | (``OfNat.ofNat, #[α, n, _]) =>
-    if ← isArithType α then
-      match (← instantiateMVars n).nat? <|> (← instantiateMVars n).rawNatLit? with
-      | some k => return some (SExpr.num k)
-      | none => return none
-    else return none
+    let lit? := (← instantiateMVars n).nat? <|> (← instantiateMVars n).rawNatLit?
+    if let some k := lit? then
+      if ← isArithType α then return some (SExpr.num k)
+      -- (a literal of another type: a constant of the encoding, linked to the function its
+      -- instance unfolds to if the problem has that function, `addOfNatLinks`)
+      if ← isGround e then
+        modify fun st => { st with ofNatLits := st.ofNatLits.push e }
+      return none
+    -- a non-literal value (`UInt32.toNat_ofNat : (OfNat.ofNat n : UInt32).toNat = n % 2 ^ 32`):
+    -- the instance, a function of `n`, unfolded (`UInt32.ofNat n`); otherwise the instance
+    -- argument depends on the bound `n` and the fact cannot be translated
+    let some u ← ofNatUnfold? e | return none
+    let saved ← get
+    try
+      let s ← trans u
+      if let some f := u.getAppFn.constName? then
+        modify fun st => { st with ofNatFuns := st.ofNatFuns.insert f }
+      return some s
+    catch ex =>
+      if ex.isInterrupt || ex.isRuntime then throw ex
+      set saved
+      return none
   -- ground arithmetic on literals is evaluated (`2 ^ 3`, `12 &&& 10`, `1 <<< 4`): otherwise these
   -- stay uninterpreted. (`grind` evaluates them too, so the replay needs nothing.)
   | (``HPow.hPow, #[α, β, γ, _, a, b]) =>
@@ -2123,6 +2177,27 @@ def addExtFacts : TransM Bool := do
         let n := (← get).extraFacts.size
         addFact pf
         if (← get).extraFacts.size > n then added := true
+  return added
+
+/-- For each ground literal `lit` of the problem (`ofNatLits`) whose instance unfolds to a
+function that an `OfNat.ofNat` with a non-literal value was unfolded to (`ofNatFuns`), the proved
+fact `lit = f k` (by `rfl`; `addFact`): a literal is a constant of the encoding, and without the
+link a fact about `OfNat.ofNat n` (`UInt32.toNat_ofNat`, translated as one about
+`UInt32.ofNat n`) said nothing about it. Returns whether facts were added. -/
+def addOfNatLinks : TransM Bool := do
+  let st ← get
+  if st.ofNatFuns.isEmpty then return false
+  let mut added := false
+  for lit in st.ofNatLits do
+    if (← get).ofNatLinked.contains lit then continue
+    let some u ← ofNatUnfold? lit | continue
+    let some f := u.getAppFn.constName? | continue
+    unless st.ofNatFuns.contains f do continue
+    modify fun st => { st with ofNatLinked := st.ofNatLinked.insert lit }
+    let pf ← mkExpectedTypeHint (← mkEqRefl lit) (← mkEq lit u)
+    let n := (← get).extraFacts.size
+    addFact pf
+    if (← get).extraFacts.size > n then added := true
   return added
 
 /-! ## Facts (hypotheses, lemmas, goal) -/

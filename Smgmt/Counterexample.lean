@@ -33,9 +33,11 @@ its parts (`proveParts`); the kernel type-checks the proof, as above.
 
 "Kernel-checked" is structural: the verdict is given only for a theorem whose type is the negation
 of the goal as the user stated it, closed over all its locals, `¬ ∀ x₁ … xₙ, goal` (`Claim`;
-`CexOrigin`: the goal at the tactic's entry, hypotheses and instance arguments as binders,
-`let`s zeta-reduced), that the kernel has type-checked (in a discarded environment, as above): a
-hypothetical proof of the goal is applied to a value of every local and to proofs of the
+`CexOrigin.statement`: the goal and its context at the tactic's entry, hypotheses and instance
+arguments as binders, the locals whose value the problem has — `let`s, and `have`s of values
+that are not proofs (`revealHaves`) — as `let`s with their values; the statement is built in that
+one place, and the kernel checks the claim's proof against it), that the kernel has type-checked (in a discarded environment, as above): a hypothetical
+proof of the goal is applied to a value of every local without one and to proofs of the
 hypotheses at the values, and the goal is refuted there (`validate`). With native evaluation, the
 proof of the decided parts is an axiom `decide P = true`, which the claim then uses. The values
 are the model's for the locals that the preprocessed goal (`preprocess`, splits, normalisation)
@@ -293,6 +295,9 @@ partial def toVal (c : VCtx) (vars : Std.HashMap String Expr) (s : SExpr) (ty : 
   if (← whnfR ty).isConstOf ``Bool then
     if s == .atom "true" then return mkConst ``Bool.true
     if s == .atom "false" then return mkConst ``Bool.false
+    -- a formula at `Bool` (cvc5 prints a `Bool`-valued function's body with connectives,
+    -- `(lambda ((x Bool)) (not x))`; z3 with `ite`): `Bool`'s connectives, a relation as `decide`
+    if let some e ← boolFormula c vars s ty fuel then return e
   let isNat ← isNatType ty
   let isInt ← isIntType ty
   let isRat ← isRatType ty
@@ -331,6 +336,32 @@ partial def toVal (c : VCtx) (vars : Std.HashMap String Expr) (s : SExpr) (ty : 
       if ← isDefEq (← inferType e) ty then return e
     throwThe String s!"not representable: {s}"
   | _ => throwThe String s!"not representable: {s}"
+
+/-- The `Bool` (`ty`) for the solver's formula `s` whose head is a connective (`not`, `and`,
+`or`, `xor`, `=>`: `!`, `&&`, `||`, `xor`, `!a || b`) or a relation (`=`, `distinct`, `<=`, `<`,
+`>=`, `>`: `decide` of the proposition, `toProp`); `none` for another head. -/
+partial def boolFormula (c : VCtx) (vars : Std.HashMap String Expr) (s : SExpr) (ty : Expr)
+    (fuel : Nat) : M (Option Expr) := do
+  let .list (.atom op :: args@(a :: as)) := s | return none
+  let sub (x : SExpr) : M Expr := toVal c vars x ty fuel
+  let bin (f : Name) : M Expr := do
+    let es ← args.mapM sub
+    return es.tail.foldl (fun acc x => mkApp2 (mkConst f) acc x) es.head!
+  match op with
+  | "not" => if as.isEmpty then return some (mkApp (mkConst ``Bool.not) (← sub a)) else return none
+  | "and" => return some (← bin ``Bool.and)
+  | "or" => return some (← bin ``Bool.or)
+  | "xor" => return some (← bin ``Bool.xor)
+  | "=>" =>
+    -- (right-associative: `(=> a b c)` is `a → (b → c)`)
+    let es ← args.mapM sub
+    return some (es.dropLast.foldr (fun x acc => mkApp2 (mkConst ``Bool.or) (mkApp (mkConst ``Bool.not) x) acc)
+      es.getLast!)
+  | "=" | "distinct" | "<=" | "<" | ">=" | ">" =>
+    if as.isEmpty then return none
+    let p ← toProp c vars s fuel
+    return some (mkApp2 (mkConst ``Decidable.decide) p (← decInst p))
+  | _ => return none
 
 /-- The Lean function (`fun x => …`) of type `ty` (a function type, up to unfolding) for the
 solver's function value `s` (`isFunShape`); `none` if `ty` is not a function type. -/
@@ -429,6 +460,8 @@ partial def toAny (c : VCtx) (vars : Std.HashMap String Expr) (s : SExpr) (fuel 
       for a in args do
         if let some e ← tryCatchThe String (some <$> toAny c vars a fuel) (fun _ => pure none) then
           return ← toVal c vars s (← inferType e) fuel
+    -- a formula: a `Bool` (`toProp` turns it into a proposition where one is expected)
+    if let some e ← boolFormula c vars s (mkConst ``Bool) fuel then return e
     if let some e ← app c vars op args fuel then return e
   | _ => pure ()
   throwThe String s!"not representable: {s}"
@@ -445,16 +478,28 @@ partial def toProp (c : VCtx) (vars : Std.HashMap String Expr) (s : SExpr) (fuel
   | .list (.atom "or" :: a :: as) =>
     let es ← (a :: as).mapM (toProp c vars · fuel)
     return es.dropLast.foldr Lean.mkOr es.getLast!
-  | .list [.atom "=>", a, b] => return ← mkArrow (← toProp c vars a fuel) (← toProp c vars b fuel)
+  | .list (.atom "=>" :: a :: as@(_ :: _)) =>
+    -- (right-associative)
+    let es ← (a :: as).mapM (toProp c vars · fuel)
+    return ← es.dropLast.foldrM (fun x acc => mkArrow x acc) es.getLast!
+  | .list (.atom "xor" :: a :: as@(_ :: _)) =>
+    -- (left-associative: `(xor a b c)` is `(a xor b) xor c`)
+    let es ← (a :: as).mapM (toProp c vars · fuel)
+    return es.tail.foldl (fun acc x => mkNot (mkIff acc x)) es.head!
   | .list [.atom "ite", cnd, a, b] =>
     let p ← toProp c vars cnd fuel
     return mkApp5 (mkConst ``ite [1]) (mkSort 0) p (← decInst p) (← toProp c vars a fuel)
       (← toProp c vars b fuel)
   | .list (.atom op :: args@(_ :: _ :: _)) =>
     if op == "=" || op == "distinct" || op == "<=" || op == "<" || op == ">=" || op == ">" then
-      -- the type of the arguments: from one that determines it
+      -- the type of the arguments: from one that determines it (a formula last: `toAny` makes
+      -- it a `Bool`, where another argument may say `Prop`)
+      let isFormula (a : SExpr) : Bool := match a with
+        | .list (.atom o :: _) => ["not", "and", "or", "xor", "=>", "=", "distinct", "<=", "<", ">=",
+            ">"].contains o
+        | _ => false
       let mut ty? : Option Expr := none
-      for a in args do
+      for a in args.filter (!isFormula ·) ++ args.filter isFormula do
         if let some e ← tryCatchThe String (some <$> toAny c vars a fuel) (fun _ => pure none) then
           ty? := some (← inferType e)
           break
@@ -507,12 +552,29 @@ inductive Verdict where
   (at the values) has no element -/
   | empty (x : Name) (ty : Expr)
 
-/-- The claim that the values refute the user's goal: the proposition `type`, `¬ ∀ x₁ … xₙ,
-goal` over the user's locals, and its proof from a proof of the conjunction of the parts (the
-instantiated hypotheses and the negated goal, `ofParts`). -/
+/-- The claim that the values refute the user's goal: the proposition `type`, `¬ statement`,
+the user's goal closed over all its locals (`CexOrigin.statement`: `¬ ∀ x₁ … xₙ, goal`, the
+locals whose value the problem has `let`s), and its proof from a proof of the conjunction of the parts (the
+instantiated hypotheses and the negated goal, `ofParts`). Made by `Claim.ofOrigin` only: the
+statement that the kernel checks is the user's goal itself, not one rebuilt alongside the proof
+(the proof's own view of it, zeta-reduced, must be the same up to the kernel's definitional
+equality, or the kernel rejects the claim). -/
 structure Claim where
-  type : Expr
+  private mk ::
+  statement : Expr
   ofParts : Expr → Expr
+
+/-- The claim refuting the user's goal `o`: its `statement`, and the proof `ofParts` that
+`proof` makes for it (or why there is none). -/
+def Claim.ofOrigin (o : CexOrigin) (proof : Expr → MetaM (Except MessageData (Expr → Expr))) :
+    MetaM (Except MessageData Claim) := do
+  let s ← o.statement
+  -- (no claim about a goal whose locals with values are quantified over: `checkStatement`)
+  if let some why ← o.checkStatement s then return .error why
+  return (← proof s).map (.mk s)
+
+/-- The proposition that the kernel checks: `¬ statement`. -/
+def Claim.type (c : Claim) : Expr := mkNot c.statement
 
 /-- A name for a declaration of the check, not in the environment. -/
 def freshCheckName (base : Name) : MetaM Name := do
@@ -1151,7 +1213,8 @@ def validate (o : CexOrigin) (vals : Array (FVarId × Except String Expr × SExp
       e := e'
     e ← Core.betaReduce e
     decIte e
-  -- (`let`s and let-bound locals zeta-reduced)
+  -- (`let`s and let-bound locals zeta-reduced: in `o.lctx`, the `have`s whose values the
+  -- problem has are `let`s too, `revealHaves`, as in the claim's statement)
   let zeta (e : Expr) : MetaM Expr := do zetaReduce (← instantiateMVars e)
   -- the user's locals (`let`s are zeta-reduced away), and whether each is a proof
   let mut decls : Array (LocalDecl × Bool) := #[]
@@ -1236,15 +1299,16 @@ def validate (o : CexOrigin) (vals : Array (FVarId × Except String Expr × SExp
     catch ex =>
       if ex.isInterrupt || ex.isRuntime then throw ex
       return (.unchecked m!"the values do not type-check: {ex.toMessageData}", chosen)
-  -- the claim: `¬ ∀ x₁ … xₙ, goal` over the user's locals (`let`s zeta-reduced), proved by
-  -- `fun h => hng (h v₁ … vₙ)` (a proof for a hypothesis, `hng` for the negated goal)
-  let goal ← zeta (← mkForallFVars (o.ctx.map mkFVar) (← instantiateMVars o.target))
-  if goal.hasFVar then return (.unchecked m!"the goal depends on a local that is not its own", chosen)
-  if goal.hasMVar then return (.unchecked m!"metavariables", chosen)
+  -- the claim: `¬ statement`, the user's goal `¬ ∀ x₁ … xₙ, goal` over the user's locals,
+  -- those whose value the problem has `let`s (`CexOrigin.statement`), proved by `fun h => hng (h v₁ … vₙ)` (a
+  -- value for each other local, a proof for a hypothesis, `hng` for the negated goal), `h` of
+  -- the statement zeta-reduced (definitionally equal: the binders are those of `decls`)
   let kinds := decls.map (·.2)
-  let claim : Claim := {
-    type := mkNot goal
-    ofParts := fun pf => Id.run do
+  let claim? ← Claim.ofOrigin o fun stmt => do
+    if stmt.hasFVar then return .error m!"the goal depends on a local that is not its own"
+    if stmt.hasMVar then return .error m!"metavariables"
+    let goal ← zeta stmt
+    return .ok fun pf => Id.run do
       let pfs := conjProjs allParts pf
       let mut as := #[]
       let mut i := 0
@@ -1256,7 +1320,10 @@ def validate (o : CexOrigin) (vals : Array (FVarId × Except String Expr × SExp
         else
           as := as.push args[j]!
           j := j + 1
-      return .lam `h goal (mkApp pfs.back! (mkAppN (.bvar 0) as)) .default }
+      return .lam `h goal (mkApp pfs.back! (mkAppN (.bvar 0) as)) .default
+  let claim ← match claim? with
+    | .ok c => pure c
+    | .error why => return (.unchecked why, chosen)
   return (← check parts native deadline claim, chosen)
 
 /-- The constructors and fields of the elements of datatype sorts that the model gives
